@@ -389,7 +389,13 @@ export default function AdminPage() {
           {state?.unsaved && <span className="adm-people is-none">ยังบันทึกผู้ชนะลงชีตไม่ได้ กำลังลองใหม่</span>}
           {people !== null && (
             <span className={`adm-people ${people.left ? "" : "is-none"}`}>
-              {people.total ? `เหลือสิทธิ์สุ่ม ${people.left} จาก ${people.total} คน` : "ยังไม่มีคนลงทะเบียน"}
+              {people.total ? (
+                <>
+                  ลงทะเบียนแล้ว <b>{people.total}</b> คน · เหลือสิทธิ์สุ่ม <b>{people.left}</b> คน
+                </>
+              ) : (
+                "ยังไม่มีคนลงทะเบียน"
+              )}
             </span>
           )}
         </div>

@@ -54,6 +54,7 @@
 .adm-conn.is-on { color: var(--aurora); }
 .adm-conn.is-off { color: var(--red-soft); }
 .adm-people { font-size: 14px; white-space: nowrap; color: var(--soft); }
+.adm-people b { color: var(--text); font-weight: 600; }
 .adm-people.is-none { color: var(--red-soft); }
 .adm-progress { flex: 1 1 180px; max-width: 320px; font-size: 14px; color: var(--soft); }
 .adm-progress b { color: var(--text); font-weight: 600; }
