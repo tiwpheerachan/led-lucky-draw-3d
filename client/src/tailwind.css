@@ -1,0 +1,12 @@
+/*
+  Tailwind v4 — scoped on purpose.
+  - No preflight: the existing Admin/Presenter pages are styled by hand (styles.css + inline styles),
+    and a global reset would change them.
+  - Only src/components is scanned, so class names used elsewhere (.card, .container, .p …) never
+    turn into Tailwind utilities.
+  Components in src/components/ui bring their own small, scoped reset.
+*/
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@source "./components";

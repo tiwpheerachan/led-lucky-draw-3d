@@ -5,7 +5,8 @@ import { Environment, Float, Sparkles } from "@react-three/drei";
 import * as THREE from "three";
 import { realtime } from "../shared/ws";
 import { getJSON, SheetPayload, RealtimeState, Winner, safeStr, resolvePrizeImage } from "../shared/api";
-import { SpinController, useSpinController } from "./SpinController";
+import { SpinController, useSpinController, type SpinCtl } from "./SpinController";
+import { PrizePreviewFullscreen } from "./PrizeReveal";
 
 /* =========================
    ✅ Error Boundary — ป้องกัน WebGL crash พาทั้งหน้าพัง
@@ -584,12 +585,12 @@ function SnowfallThin() {
    ✅ SnowBall
 ========================= */
 function SnowBall({
-  angle,
+  spin,
   names,
   iceBurstTrigger,
   spinning,
 }: {
-  angle: number;
+  spin: SpinCtl;
   names: string[];
   iceBurstTrigger: number;
   spinning: boolean;
@@ -600,13 +601,13 @@ function SnowBall({
 
   const groupRef  = useRef<THREE.Group>(null);
   const fireRef   = useRef<THREE.Mesh>(null);
-  const idleAngle = useRef(0);
   const fireTime  = useRef(0);
 
   useFrame((_, dt) => {
-    idleAngle.current += dt * (spinning ? 3.2 : 0.18);
+    // the spin eases inside the render loop: no React re-render per frame
+    const a = spin.step(Math.min(dt, 0.05));
     if (groupRef.current) {
-      groupRef.current.rotation.y = angle * 0.65 + idleAngle.current;
+      groupRef.current.rotation.y = a;
     }
 
     // fire ring pulse
@@ -1347,24 +1348,17 @@ export default function PresenterPage() {
 
       if (msg.type === "STARTED") {
         setState(msg.payload);
-        spin.start();
-
         iceBurstRef.current += 1;
         setIceBurstTrigger(iceBurstRef.current);
-
-        playOneShot("start", 0.85);
-        playLoop(0.35);
       }
 
-      if (msg.type === "STOPPING") {
-        const winner: Winner | null = msg.payload?.winner || null;
-        setState(msg.payload);
-        spin.stopWithWinner(winner);
-        stopLoop(180);
-      }
+      // spin and sound follow state.spinning (see the effect below), so a missed message or a reconnect
+      // can never leave the globe spinning or the loop playing
+      if (msg.type === "STOPPING") setState(msg.payload);
     });
     return off;
-  }, [spin]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- subscribe once; `spin` is stable
+  }, []);
 
   useEffect(() => {
     (async () => {
@@ -1405,7 +1399,7 @@ export default function PresenterPage() {
 
   useEffect(() => {
     const was = lastPreviewOpenRef.current;
-    if (!was && previewOpen) playOneShot("preview", 0.7);
+    // the preview has its own sounds now, synced to the pack opening (see PrizeReveal.tsx)
     lastPreviewOpenRef.current = previewOpen;
   }, [previewOpen]);
 
@@ -1414,10 +1408,14 @@ export default function PresenterPage() {
     const spinningPrev = lastSpinningRef.current;
 
     if (!spinningPrev && spinningNow) {
+      spin.start();
       playOneShot("start", 0.85);
       playLoop(0.35);
     }
-    if (spinningPrev && !spinningNow) stopLoop(250);
+    if (spinningPrev && !spinningNow) {
+      spin.stop();
+      stopLoop(200);
+    }
 
     lastSpinningRef.current = spinningNow;
   }, [state?.spinning]);
@@ -1451,6 +1449,8 @@ export default function PresenterPage() {
 
       <PrizePreviewFullscreen
         open={previewOpen}
+        prizeId={currentPrizeId}
+        prizeQty={prizeQtyNum}
         prizeName={prizeName}
         prizeImg={prizeImg}
         prizeIndex={previewIndex}
@@ -1487,7 +1487,7 @@ export default function PresenterPage() {
 
             <Float speed={1.15} floatIntensity={0.08} rotationIntensity={0.1}>
               <group position={[0, -0.02, 0]}>
-                <SnowBall angle={spin.angle} names={names} iceBurstTrigger={iceBurstTrigger} spinning={!!state?.spinning} />
+                <SnowBall spin={spin} names={names} iceBurstTrigger={iceBurstTrigger} spinning={!!state?.spinning} />
               </group>
             </Float>
 
@@ -1574,496 +1574,6 @@ export default function PresenterPage() {
         </div>
       )}
 
-    </div>
-  );
-}
-
-/* =========================
-   ✅ Prize Preview Fullscreen — Premium
-========================= */
-function PrizePreviewFullscreen({
-  open,
-  prizeName,
-  prizeImg,
-  prizeIndex,
-  hint,
-}: {
-  open: boolean;
-  prizeName: string;
-  prizeImg: string;
-  prizeIndex?: number;
-  hint?: string;
-}) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const rafRef = useRef<number>(0);
-
-  useEffect(() => {
-    if (!open) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-
-    let W = canvas.width  = canvas.offsetWidth  || window.innerWidth;
-    let H = canvas.height = canvas.offsetHeight || window.innerHeight;
-
-    const ctx = canvas.getContext("2d")!;
-    let alive = true;
-
-    /* ---- types ---- */
-    interface Star   { x:number; y:number; r:number; alpha:number; twinkle:number; phase:number }
-    interface Shoot  { x:number; y:number; vx:number; vy:number; len:number; alpha:number; life:number; maxLife:number; color:string }
-    interface Petal  { x:number; y:number; vx:number; vy:number; rot:number; drot:number; s:number; alpha:number; life:number; maxLife:number; color:string }
-    interface Sparkl { x:number; y:number; r:number; alpha:number; life:number; maxLife:number; color:string; rot:number; drot:number }
-
-    /* ---- pools ---- */
-    const stars:   Star[]   = [];
-    const shoots:  Shoot[]  = [];
-    const petals:  Petal[]  = [];
-    const sparkles:Sparkl[] = [];
-
-    const STAR_COLORS   = ["#FFD6F0","#FFB3E6","#FFC0FF","#E8D5FF","#D4EEFF","#FFFDE4"];
-    const PETAL_COLORS  = ["#FFB7D5","#FFC8E8","#FFD6F0","#FFDDF4","#F9C6E8","#EFC9FF","#D6E8FF"];
-    const SHOOT_COLORS  = ["#FFFFFF","#FFE8F8","#FFD4F0","#E8D0FF","#D0E8FF"];
-
-    /* ---- init stars ---- */
-    for (let i = 0; i < 90; i++) {
-      stars.push({
-        x: Math.random() * W, y: Math.random() * H,
-        r: 0.5 + Math.random() * 2.2,
-        alpha: 0.15 + Math.random() * 0.55,
-        twinkle: 0.008 + Math.random() * 0.022,
-        phase: Math.random() * Math.PI * 2,
-      });
-    }
-
-    /* ---- helpers ---- */
-    const spawnShoot = () => {
-      const fromLeft = Math.random() < 0.5;
-      const x = fromLeft ? -40 : W + 40;
-      const y = Math.random() * H * 0.65;
-      const angle = fromLeft
-        ? (Math.PI / 6  + Math.random() * Math.PI / 8)
-        : (Math.PI - Math.PI / 6 - Math.random() * Math.PI / 8);
-      const speed = 9 + Math.random() * 7;
-      shoots.push({
-        x, y,
-        vx: Math.cos(angle) * speed,
-        vy: Math.sin(angle) * speed,
-        len: 90 + Math.random() * 110,
-        alpha: 0,
-        life: 0,
-        maxLife: 55 + Math.floor(Math.random() * 30),
-        color: SHOOT_COLORS[Math.floor(Math.random() * SHOOT_COLORS.length)],
-      });
-    };
-
-    const spawnPetal = () => {
-      petals.push({
-        x: Math.random() * W,
-        y: -18,
-        vx: (Math.random() - 0.5) * 1.4,
-        vy: 0.7 + Math.random() * 1.2,
-        rot: Math.random() * Math.PI * 2,
-        drot: (Math.random() - 0.5) * 0.08,
-        s: 5 + Math.random() * 9,
-        alpha: 0.55 + Math.random() * 0.40,
-        life: 0,
-        maxLife: 320 + Math.floor(Math.random() * 160),
-        color: PETAL_COLORS[Math.floor(Math.random() * PETAL_COLORS.length)],
-      });
-    };
-
-    const spawnSparkle = () => {
-      sparkles.push({
-        x: Math.random() * W,
-        y: Math.random() * H,
-        r: 2.5 + Math.random() * 5,
-        alpha: 0,
-        life: 0,
-        maxLife: 60 + Math.floor(Math.random() * 50),
-        color: STAR_COLORS[Math.floor(Math.random() * STAR_COLORS.length)],
-        rot: Math.random() * Math.PI * 2,
-        drot: (Math.random() - 0.5) * 0.12,
-      });
-    };
-
-    const drawStar4 = (cx:number,cy:number,r:number,col:string,a:number,rot:number) => {
-      ctx.save();
-      ctx.globalAlpha = a;
-      ctx.fillStyle = col;
-      ctx.shadowColor = col;
-      ctx.shadowBlur = r * 3;
-      ctx.translate(cx, cy);
-      ctx.rotate(rot);
-      ctx.beginPath();
-      for (let i = 0; i < 4; i++) {
-        const outerA = (Math.PI * 2 * i / 4);
-        const innerA = outerA + Math.PI / 4;
-        if (i === 0) ctx.moveTo(Math.cos(outerA) * r, Math.sin(outerA) * r);
-        else         ctx.lineTo(Math.cos(outerA) * r, Math.sin(outerA) * r);
-        ctx.lineTo(Math.cos(innerA) * r * 0.32, Math.sin(innerA) * r * 0.32);
-      }
-      ctx.closePath();
-      ctx.fill();
-      ctx.restore();
-    };
-
-    /* ---- timers ---- */
-    let shootTimer = 0;
-    let petalTimer = 0;
-    let sparkTimer = 0;
-    let lastTs = performance.now();
-
-    for (let i = 0; i < 18; i++) spawnPetal();
-    for (let i = 0; i < 12; i++) spawnSparkle();
-    setTimeout(() => { if (alive) spawnShoot(); }, 400);
-    setTimeout(() => { if (alive) spawnShoot(); }, 1400);
-
-    const tick = (ts: number) => {
-      if (!alive) return;
-      const dt = Math.min(ts - lastTs, 50);
-      lastTs = ts;
-
-      ctx.clearRect(0, 0, W, H);
-
-      shootTimer  += dt;
-      petalTimer  += dt;
-      sparkTimer  += dt;
-
-      if (shootTimer  > 2200 + Math.random() * 1800) { shootTimer  = 0; spawnShoot();  if (Math.random()<0.35) setTimeout(()=>{ if(alive) spawnShoot(); }, 320); }
-      if (petalTimer  > 280  + Math.random() * 180)  { petalTimer  = 0; spawnPetal();  if (Math.random()<0.45) spawnPetal(); }
-      if (sparkTimer  > 320  + Math.random() * 280)  { sparkTimer  = 0; spawnSparkle(); }
-
-      /* twinkling background stars */
-      for (const s of stars) {
-        s.phase += s.twinkle;
-        const a = s.alpha * (0.45 + 0.55 * Math.abs(Math.sin(s.phase)));
-        ctx.save();
-        ctx.globalAlpha = a;
-        ctx.fillStyle = STAR_COLORS[Math.floor(Math.random() * STAR_COLORS.length) % STAR_COLORS.length] || "#FFD6F0";
-        ctx.shadowColor = "#FFB3E6";
-        ctx.shadowBlur = s.r * 2.5;
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
-
-      /* shooting stars */
-      for (let i = shoots.length - 1; i >= 0; i--) {
-        const s = shoots[i];
-        s.x += s.vx; s.y += s.vy; s.life++;
-        const prog = s.life / s.maxLife;
-        s.alpha = prog < 0.15 ? prog / 0.15 : prog > 0.75 ? (1 - prog) / 0.25 : 1;
-
-        const tx = s.x - Math.cos(Math.atan2(s.vy, s.vx)) * s.len;
-        const ty = s.y - Math.sin(Math.atan2(s.vy, s.vx)) * s.len;
-
-        const grad = ctx.createLinearGradient(tx, ty, s.x, s.y);
-        grad.addColorStop(0,   "rgba(255,255,255,0)");
-        grad.addColorStop(0.6, `rgba(255,220,240,${s.alpha * 0.55})`);
-        grad.addColorStop(1,   `rgba(255,255,255,${s.alpha * 0.95})`);
-
-        ctx.save();
-        ctx.globalAlpha = 1;
-        ctx.strokeStyle = grad;
-        ctx.lineWidth = 2.2;
-        ctx.lineCap = "round";
-        ctx.beginPath();
-        ctx.moveTo(tx, ty);
-        ctx.lineTo(s.x, s.y);
-        ctx.stroke();
-
-        /* head sparkle */
-        ctx.globalAlpha = s.alpha * 0.85;
-        ctx.fillStyle = "#FFFFFF";
-        ctx.shadowColor = "#FFD6F0";
-        ctx.shadowBlur = 12;
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, 2.8, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-
-        /* leave tiny trail sparkles */
-        if (Math.random() < 0.35) {
-          sparkles.push({
-            x: s.x + (Math.random() - 0.5) * 6,
-            y: s.y + (Math.random() - 0.5) * 6,
-            r: 1.5 + Math.random() * 2.5,
-            alpha: 0.7 * s.alpha,
-            life: 0, maxLife: 22,
-            color: "#FFE0F8",
-            rot: Math.random() * Math.PI * 2,
-            drot: 0.1,
-          });
-        }
-
-        if (s.life >= s.maxLife) shoots.splice(i, 1);
-      }
-
-      /* petals */
-      for (let i = petals.length - 1; i >= 0; i--) {
-        const p = petals[i];
-        p.x  += p.vx + Math.sin(p.life * 0.028) * 0.55;
-        p.y  += p.vy;
-        p.rot += p.drot;
-        p.life++;
-        const fade = Math.max(0, 1 - Math.pow(p.life / p.maxLife, 2));
-
-        ctx.save();
-        ctx.globalAlpha = p.alpha * fade;
-        ctx.translate(p.x, p.y);
-        ctx.rotate(p.rot);
-        ctx.fillStyle = p.color;
-        ctx.shadowColor = p.color;
-        ctx.shadowBlur = 5;
-        /* petal ellipse */
-        ctx.beginPath();
-        ctx.ellipse(0, 0, p.s, p.s * 1.6, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-
-        if (p.life >= p.maxLife || p.y > H + 30) petals.splice(i, 1);
-      }
-
-      /* 4-pointed sparkles */
-      for (let i = sparkles.length - 1; i >= 0; i--) {
-        const sp = sparkles[i];
-        sp.life++;
-        sp.rot += sp.drot;
-        const prog = sp.life / sp.maxLife;
-        const a = sp.alpha * (prog < 0.3 ? prog / 0.3 : 1 - (prog - 0.3) / 0.7);
-        drawStar4(sp.x, sp.y, sp.r, sp.color, Math.max(0, a), sp.rot);
-        if (sp.life >= sp.maxLife) sparkles.splice(i, 1);
-      }
-
-      rafRef.current = requestAnimationFrame(tick);
-    };
-
-    rafRef.current = requestAnimationFrame(tick);
-
-    return () => {
-      alive = false;
-      cancelAnimationFrame(rafRef.current);
-      ctx.clearRect(0, 0, W, H);
-    };
-  }, [open]);
-
-  if (!open) return null;
-
-  return (
-    <div style={{
-      position: "absolute", inset: 0, zIndex: 9999,
-      display: "grid", placeItems: "center", padding: 28,
-      background: "rgba(255,240,250,0.55)",
-      backdropFilter: "blur(12px)",
-    }}>
-      {/* princess animation canvas — behind card */}
-      <canvas
-        ref={canvasRef}
-        style={{
-          position: "absolute", inset: 0,
-          width: "100%", height: "100%",
-          pointerEvents: "none", zIndex: 0,
-        }}
-      />
-
-      {/* card */}
-      <div style={{
-        position: "relative", zIndex: 1,
-        width: "min(980px, 100%)",
-        borderRadius: 40,
-        overflow: "hidden",
-        background: "#FFFFFF",
-        border: "1.5px solid rgba(255,182,216,.35)",
-        boxShadow:
-          "0 0 0 1px rgba(255,255,255,.9)," +
-          "0 28px 80px rgba(200,80,140,.14)," +
-          "0 0 120px rgba(255,200,230,.22)",
-        animation: "pvPopIn .44s cubic-bezier(0.34,1.52,0.64,1) both",
-      }}>
-        <style>{`
-          @keyframes pvPopIn {
-            from { transform: scale(.88) translateY(22px); opacity:0; }
-            to   { transform: scale(1)   translateY(0);    opacity:1; }
-          }
-          @keyframes pvShimmer {
-            0%   { transform: translateX(-80%) skewX(-10deg); opacity:0; }
-            25%  { opacity:1; }
-            75%  { opacity:.7; }
-            100% { transform: translateX(210%)  skewX(-10deg); opacity:0; }
-          }
-          @keyframes pvFloat {
-            0%,100% { transform: translateY(0px)  scale(1); }
-            50%     { transform: translateY(-10px) scale(1.018); }
-          }
-          @keyframes pvImgGlow {
-            0%,100% { filter: drop-shadow(0 12px 32px rgba(220,80,150,.18)); }
-            50%     { filter: drop-shadow(0 18px 52px rgba(220,80,150,.38)); }
-          }
-          @keyframes pvBadge {
-            0%,100% { box-shadow: 0 4px 18px rgba(245,100,160,.30); }
-            50%     { box-shadow: 0 4px 32px rgba(245,100,160,.58); }
-          }
-          @keyframes pvDot {
-            0%,100% { opacity:.6; transform:scale(1); }
-            50%     { opacity:1;  transform:scale(1.3); box-shadow:0 0 10px #F472B6; }
-          }
-          @keyframes pvTopBar {
-            0%,100% { opacity:.7; }
-            50%     { opacity:1; }
-          }
-        `}</style>
-
-        {/* shimmer */}
-        <div style={{
-          position:"absolute", inset:0, overflow:"hidden",
-          borderRadius:40, pointerEvents:"none", zIndex:0,
-        }}>
-          <div style={{
-            position:"absolute", top:0, left:0,
-            width:"32%", height:"100%",
-            background:"linear-gradient(90deg,transparent,rgba(255,200,230,.55),transparent)",
-            animation:"pvShimmer 3.4s ease-in-out infinite",
-          }} />
-        </div>
-
-        {/* pink top accent */}
-        <div style={{
-          position:"absolute", top:0, left:0, right:0,
-          height:3, zIndex:2,
-          background:"linear-gradient(90deg,transparent,#F9A8D4 20%,#F472B6 50%,#F9A8D4 80%,transparent)",
-          animation:"pvTopBar 2.5s ease-in-out infinite",
-        }} />
-
-        <div style={{
-          display:"grid", gridTemplateColumns:"1fr 1fr",
-          minHeight:480, position:"relative", zIndex:1,
-        }}>
-          {/* LEFT — image */}
-          <div style={{
-            position:"relative",
-            display:"flex", alignItems:"center", justifyContent:"center",
-            padding:48,
-            background:"radial-gradient(ellipse 85% 80% at 50% 55%, rgba(255,182,212,.12), transparent 65%)",
-            borderRight:"1px solid rgba(255,182,212,.18)",
-          }}>
-            {/* dot pattern */}
-            <div style={{
-              position:"absolute", inset:0, opacity:.04,
-              backgroundImage:"radial-gradient(circle, rgba(220,80,150,.7) 1px, transparent 1px)",
-              backgroundSize:"26px 26px",
-            }} />
-            {/* corner sparkles (CSS) */}
-            {[
-              {top:16,left:18},{top:16,right:18},
-              {bottom:16,left:18},{bottom:16,right:18},
-            ].map((pos,i) => (
-              <div key={i} style={{
-                position:"absolute", ...pos as any,
-                fontSize:16, opacity:.55,
-                animation:`pvDot ${1.6+i*0.4}s ease-in-out infinite`,
-              }}>✦</div>
-            ))}
-
-            <div style={{
-              position:"relative",
-              animation:"pvFloat 4.2s ease-in-out infinite",
-            }}>
-              <div style={{
-                position:"absolute", inset:-22, borderRadius:40,
-                background:"radial-gradient(ellipse at 50% 65%, rgba(240,100,170,.24), transparent 60%)",
-                filter:"blur(22px)",
-              }} />
-              <img
-                src={prizeImg || "/placeholder.png"}
-                alt=""
-                style={{
-                  position:"relative",
-                  width:"min(290px,100%)", height:"min(290px,100%)",
-                  objectFit:"contain", borderRadius:28, display:"block",
-                  animation:"pvImgGlow 3s ease-in-out infinite",
-                }}
-                onError={(e) => ((e.currentTarget as HTMLImageElement).style.display = "none")}
-              />
-            </div>
-          </div>
-
-          {/* RIGHT — info */}
-          <div style={{
-            padding:"44px 40px 40px",
-            display:"flex", flexDirection:"column",
-            justifyContent:"center", gap:0,
-          }}>
-            {/* badge */}
-            <div style={{
-              display:"inline-flex", alignItems:"center", gap:8,
-              padding:"9px 18px", borderRadius:999,
-              background:"linear-gradient(90deg,#F472B6,#F9A8D4)",
-              width:"fit-content", marginBottom:20,
-              animation:"pvBadge 2.4s ease-in-out infinite",
-            }}>
-              <span style={{
-                fontSize:13, fontWeight:800,
-                color:"#fff", letterSpacing:.5,
-                textShadow:"0 1px 4px rgba(180,50,100,.4)",
-              }}>
-                👑 {typeof prizeIndex === "number" ? `รางวัลที่ ${prizeIndex}` : "รางวัล"}
-              </span>
-            </div>
-
-            {/* divider */}
-            <div style={{
-              width:52, height:3, marginBottom:20, borderRadius:999,
-              background:"linear-gradient(90deg,#F472B6,#E879F9,#818CF8)",
-              boxShadow:"0 0 12px rgba(244,114,182,.45)",
-            }} />
-
-            {/* prize name */}
-            <div style={{
-              fontSize:"clamp(30px,3.8vw,54px)",
-              lineHeight:1.08, fontWeight:800,
-              color:"#2d0a1e", letterSpacing:-1,
-              marginBottom:12,
-              textShadow:"0 2px 14px rgba(240,100,160,.14)",
-            }}>
-              {prizeName || "—"}
-            </div>
-
-            {/* hint */}
-            <div style={{
-              fontSize:15, color:"rgba(120,40,80,.50)",
-              fontWeight:500, marginBottom:28, lineHeight:1.6,
-            }}>
-              {hint || "กด START เพื่อเริ่มหมุนสุ่ม"}
-            </div>
-
-            {/* status */}
-            <div style={{
-              display:"flex", alignItems:"center", gap:12,
-              padding:"13px 18px", borderRadius:18,
-              background:"rgba(244,114,182,.06)",
-              border:"1px solid rgba(244,114,182,.20)",
-            }}>
-              <div style={{
-                width:9, height:9, borderRadius:"50%",
-                background:"#F472B6", flexShrink:0,
-                animation:"pvDot 2s ease-in-out infinite",
-              }} />
-              <span style={{
-                fontSize:13, color:"rgba(100,30,60,.60)", fontWeight:600,
-              }}>
-                รอการสุ่มรางวัล — ระบบพร้อม
-              </span>
-            </div>
-
-            {/* bottom bar */}
-            <div style={{
-              marginTop:24, height:3, borderRadius:999,
-              background:"linear-gradient(90deg,rgba(244,114,182,0),rgba(244,114,182,.5) 40%,rgba(232,121,249,.5) 60%,rgba(244,114,182,0))",
-            }} />
-          </div>
-        </div>
-      </div>
     </div>
   );
 }

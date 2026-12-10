@@ -107,7 +107,9 @@ class RealtimeClient {
 
   on(fn: Handler) {
     this.handlers.add(fn);
-    return () => this.handlers.delete(fn);
+    return () => {
+      this.handlers.delete(fn);
+    };
   }
 
   send(type: string, payload?: any) {

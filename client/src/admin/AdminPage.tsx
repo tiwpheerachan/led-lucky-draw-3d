@@ -150,6 +150,21 @@ export default function AdminPage() {
   }, [prizes, selectedPrizeId]);
 
   const isSpinning = !!state?.spinning;
+
+  // START/STOP lock: set the moment a button is pressed, cleared when the server answers (or after a few
+  // seconds, in case the connection drops), so a double click can't send the command twice.
+  const [pending, setPending] = useState<null | "start" | "stop">(null);
+  const pendingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  function lockFor(kind: "start" | "stop") {
+    setPending(kind);
+    if (pendingTimer.current) clearTimeout(pendingTimer.current);
+    pendingTimer.current = setTimeout(() => setPending(null), 6000);
+  }
+  function unlock() {
+    if (pendingTimer.current) clearTimeout(pendingTimer.current);
+    pendingTimer.current = null;
+    setPending(null);
+  }
   const previewOpen = !!state?.ui?.showPrizePreview;
 
   // ✅ sync ref ทุกครั้งที่ selectedPrizeId เปลี่ยน
@@ -202,10 +217,17 @@ export default function AdminPage() {
     const off = realtime.on((msg) => {
       if (msg.type === "CONNECTED") setConnected(true);
       if (msg.type === "DISCONNECTED") setConnected(false);
-      if (msg.type === "STATE") setState(msg.payload);
-      if (msg.type === "STARTED") setState(msg.payload);
+      if (msg.type === "STATE") {
+        setState(msg.payload);
+        unlock();
+      }
+      if (msg.type === "STARTED") {
+        setState(msg.payload);
+        unlock();
+      }
       if (msg.type === "STOPPING") {
         setState(msg.payload);
+        unlock();
         // prizeWinners อัปเดตอัตโนมัติผ่าน STATE payload จาก server
       }
     });
@@ -213,11 +235,8 @@ export default function AdminPage() {
   }, []);
 
   useEffect(() => {
-    const prev = lastSpinningRef.current;
-    const now = !!state?.spinning;
-    if (!prev && now) playSound("start");
-    if (prev && !now) playSound("stop");
-    lastSpinningRef.current = now;
+    // start/stop sounds play on the button press (pressStart / pressStop), not again here
+    lastSpinningRef.current = !!state?.spinning;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state?.spinning]);
 
@@ -320,12 +339,16 @@ export default function AdminPage() {
   }
 
   function pressStart() {
-    realtime.send("SET_UI", { ui: { showPrizePreview: false } });
+    if (pending || isSpinning) return;
+    lockFor("start");
+    // the server closes the preview itself as the spin starts
     realtime.send("START_SPIN");
     playSound("start");
   }
 
   function pressStop() {
+    if (pending || !isSpinning) return;
+    lockFor("stop");
     realtime.send("STOP_SPIN", { mapping, operator });
     playSound("stop");
   }
@@ -923,7 +946,7 @@ export default function AdminPage() {
                   labelCN="开始"
                   sub={currentPrizeFull ? `ครบ ${prizeQtyNum} คนแล้ว` : "เริ่มหมุน"}
                   active={isSpinning}
-                  disabled={!connected || isSpinning || !selectedPrize || currentPrizeFull}
+                  disabled={!connected || !!pending || isSpinning || !selectedPrize || currentPrizeFull}
                   onClick={pressStart}
                 />
                 <DockBtn
@@ -931,7 +954,7 @@ export default function AdminPage() {
                   labelCN="停止"
                   sub="หยุด + เลือกผู้ชนะ"
                   danger
-                  disabled={!connected || !isSpinning || !selectedPrize}
+                  disabled={!connected || !!pending || !isSpinning || !selectedPrize}
                   onClick={pressStop}
                 />
               </div>

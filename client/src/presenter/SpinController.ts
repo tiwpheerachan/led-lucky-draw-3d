@@ -1,55 +1,63 @@
-import { useEffect, useRef, useState } from "react";
-import type { Winner } from "../shared/api";
+import { useRef } from "react";
 
-export function useSpinController() {
-  const raf = useRef<number | null>(null);
-  const [spinning, setSpinning] = useState(false);
-  const [angle, setAngle] = useState(0);
+/**
+ * The globe's spin, kept entirely in refs: the 3D scene reads it every frame inside useFrame, so spinning never
+ * re-renders React (it used to set state 60 times a second, re-rendering the whole presenter page).
+ *
+ * start() / stop() only change the speed the globe eases toward; the easing itself happens in step(), called
+ * from the render loop with the frame's time step, so it is smooth at any frame rate.
+ */
+export type SpinCtl = {
+  /** Current angle, in radians. */
+  angle: { current: number };
+  start: () => void;
+  stop: () => void;
+  /** Advance by dt seconds; returns the angle. */
+  step: (dt: number) => number;
+};
 
-  const angleRef = useRef(0);
-  const velRef = useRef(0);
-  const targetVelRef = useRef(0);
+// speeds in radians per second
+const IDLE_SPEED = 0.7; // a gentle turn while waiting
+const SPIN_SPEED = 13; // the draw
+const COAST_SPEED = 0.25; // what it slows to after STOP, before settling back to idle
 
-  // ✅ speed tuning
-  const IDLE_SPEED = 0.012;   // หมุนเบาๆ ตอนยังไม่กด start (ดูมีชีวิต)
-  const SPIN_SPEED = 0.22;    // ✅ เร็วขึ้นมาก
-  const STOP_SPEED = 0.004;   // ลดความเร็วตอนจะหยุด
+export function useSpinController(): SpinCtl {
+  const ref = useRef<SpinCtl | null>(null);
+  if (!ref.current) {
+    const angle = { current: 0 };
+    let vel = IDLE_SPEED;
+    let target = IDLE_SPEED;
+    // after STOP: brake hard toward a crawl, then drift back up to the idle turn
+    let coastUntil = 0;
+    let spinning = false;
 
-  const start = () => {
-    setSpinning(true);
-    targetVelRef.current = SPIN_SPEED;
-  };
-
-  const stopWithWinner = (_winner: Winner | null) => {
-    targetVelRef.current = STOP_SPEED;
-    setTimeout(() => {
-      targetVelRef.current = 0;
-      setTimeout(() => setSpinning(false), 650);
-    }, 1500);
-  };
-
-  useEffect(() => {
-    velRef.current = IDLE_SPEED;
-
-    const tick = () => {
-      const diff = targetVelRef.current - velRef.current;
-      const k = spinning ? 0.09 : 0.05; // เร่งไวตอนหมุน, ผ่อนช้าๆตอนหยุด
-      velRef.current += diff * k;
-
-      angleRef.current += velRef.current;
-      setAngle(angleRef.current);
-
-      raf.current = requestAnimationFrame(tick);
+    ref.current = {
+      angle,
+      start() {
+        spinning = true;
+        coastUntil = 0;
+        target = SPIN_SPEED;
+      },
+      stop() {
+        if (!spinning) return;
+        spinning = false;
+        target = COAST_SPEED;
+        coastUntil = performance.now() + 2200;
+      },
+      step(dt) {
+        if (!spinning && coastUntil && performance.now() > coastUntil) {
+          coastUntil = 0;
+          target = IDLE_SPEED;
+        }
+        // spin up quickly, slow down gently
+        const rate = target > vel ? 3.2 : 1.4;
+        vel += (target - vel) * (1 - Math.exp(-dt * rate));
+        angle.current += vel * dt;
+        return angle.current;
+      },
     };
-
-    raf.current = requestAnimationFrame(tick);
-    return () => {
-      if (raf.current) cancelAnimationFrame(raf.current);
-      raf.current = null;
-    };
-  }, [spinning]);
-
-  return { spinning, angle, start, stopWithWinner };
+  }
+  return ref.current;
 }
 
 export function SpinController() {
