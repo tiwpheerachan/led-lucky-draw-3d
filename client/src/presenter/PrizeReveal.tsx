@@ -36,9 +36,6 @@ const GOLD_CONFETTI = ["#fff3c4", "#f3d27a", "#e0b453", "#b8862c", "#ffffff", "#
 const GOLD_RAYS =
   "repeating-conic-gradient(from 0deg, rgba(255,222,150,.42) 0 5deg, rgba(255,222,150,0) 5deg 15deg)";
 
-/** The stand-in picture until the real prize photos (cut out, on transparent backgrounds) are in. */
-const SAMPLE_PRIZE_IMG = "/images/prizes/sample-robot-vacuum.png";
-
 const goldText: CSSProperties = {
   backgroundImage: GOLD_TEXT,
   WebkitBackgroundClip: "text",
@@ -63,8 +60,6 @@ export function PrizePreviewFullscreen({
   prizeName: string;
   prizeImg: string;
   prizeIndex?: number;
-  /** No longer shown on the card screen; kept so the caller's props still fit. */
-  hint?: string;
 }) {
   const [soundLocked, setSoundLocked] = useState(true);
   useEffect(() => {
@@ -130,7 +125,7 @@ export function PrizePreviewFullscreen({
 /* =========================
    Gold dust drifting up through the light, with a few soft bokeh discs
 ========================= */
-function GoldDust() {
+export function GoldDust() {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const cv = ref.current!;
@@ -240,8 +235,7 @@ function PrizePackReveal({
           "radial-gradient(120% 70% at 28% 18%, #3b3448 0%, #1a1622 42%, #0a090e 100%)",
         cards: [
           {
-            src: prizeImg || SAMPLE_PRIZE_IMG,
-            fallbackSrc: SAMPLE_PRIZE_IMG,
+            src: prizeImg,
             alt: prizeName,
             name: prizeName || "—",
             no: label,
@@ -345,8 +339,7 @@ function PrizePackReveal({
    The card face: gold border, dark body, the prize standing out of a holographic window
 ========================= */
 function PrizeFace({ card }: { card: PackCard }) {
-  const [src, setSrc] = useState(card.src);
-  const [noImg, setNoImg] = useState(false);
+  const [noImg, setNoImg] = useState(!card.src);
   const year = new Date().getFullYear();
 
   return (
@@ -403,16 +396,18 @@ function PrizeFace({ card }: { card: PackCard }) {
           </div>
 
           {noImg ? (
-            <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", fontSize: "clamp(64px, 13vh, 140px)" }}>🎁</div>
+            // no picture, or a dead link: the emblem, never a picture of some other product
+            <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center" }}>
+              <svg viewBox="0 0 100 100" style={{ width: "52%", filter: "drop-shadow(0 0 22px rgba(255,214,140,.5))" }} aria-hidden="true">
+                <path d="M50 4 C56 34 66 44 96 50 C66 56 56 66 50 96 C44 66 34 56 4 50 C34 44 44 34 50 4 Z" fill="url(#prGem)" />
+              </svg>
+            </div>
           ) : (
             <img
-              src={src}
+              src={card.src}
               alt={card.alt}
               draggable={false}
-              onError={() => {
-                if (card.fallbackSrc && src !== card.fallbackSrc) setSrc(card.fallbackSrc);
-                else setNoImg(true);
-              }}
+              onError={() => setNoImg(true)}
               style={{
                 // inside the window, standing on its floor shadow
                 position: "absolute", left: "7%", top: "7%",

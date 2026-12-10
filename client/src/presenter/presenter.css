@@ -1,0 +1,233 @@
+/* The LED wall. Sizes use vh so the show looks the same on any wall. Everything is prefixed pr- */
+.pr-root {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: #07060d;
+  color: #f8efd9;
+  font-family: Kanit, system-ui, sans-serif;
+  cursor: default;
+}
+.pr-root h1, .pr-root h2, .pr-root p, .pr-root ol { margin: 0; padding: 0; }
+.pr-fill { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+
+/* Gold lettering, lit from above. The padding leaves room for Thai marks, which the clip would cut off */
+.pr-gold {
+  padding: 0.12em 0.06em;
+  background: linear-gradient(180deg, #fffbe9 18%, #f8dc97 44%, #d09a3a 62%, #f9e4a8 84%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone; /* each line gets the full sheen */
+  color: transparent;
+}
+
+/* ---- the scene: a box with the picture's own proportions that always covers the wall, so whatever is
+   placed on the mirror stays on the mirror ---- */
+.pr-scene {
+  --w: max(100vw, calc(100vh * 1984 / 993));
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: var(--w);
+  height: calc(var(--w) * 993 / 1984);
+  translate: -50% -50%;
+  scale: 1.016; /* hides the thin border in the picture */
+}
+.pr-scene img { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* night falls on the meadow … */
+.pr-dim { filter: brightness(0.5) saturate(0.6) contrast(1.06); }
+/* … while the mirror and the enchantress keep their light */
+.pr-lit {
+  -webkit-mask-image: radial-gradient(20% 50% at 50.3% 49.5%, #000 80%, transparent 100%),
+    radial-gradient(19% 46% at 78% 34%, #000 25%, transparent 100%);
+  mask-image: radial-gradient(20% 50% at 50.3% 49.5%, #000 80%, transparent 100%),
+    radial-gradient(19% 46% at 78% 34%, #000 25%, transparent 100%);
+}
+.pr-shade {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(60% 75% at 52% 45%, transparent 45%, rgba(7, 6, 16, 0.62) 100%),
+    linear-gradient(0deg, rgba(7, 6, 16, 0.75), transparent 45%);
+}
+
+/* the glass: the sky inside the mirror turns to a violet night */
+.pr-glass {
+  position: absolute;
+  left: 50.25%;
+  top: 49.8%;
+  width: 25.6%;
+  height: 65%;
+  translate: -50% -50%;
+  border-radius: 50%;
+  -webkit-mask-image: radial-gradient(50% 50%, #000 88%, transparent 100%);
+  mask-image: radial-gradient(50% 50%, #000 88%, transparent 100%);
+  background: radial-gradient(60% 55% at 50% 45%, rgba(62, 36, 104, 0.82), rgba(26, 15, 58, 0.93) 60%, rgba(9, 6, 26, 0.98));
+}
+.pr-glass::before {
+  content: "";
+  position: absolute;
+  inset: -40%;
+  opacity: 0;
+  background: repeating-conic-gradient(rgba(255, 219, 140, 0.14) 0 4deg, transparent 10deg 20deg);
+  -webkit-mask-image: radial-gradient(closest-side, #000, transparent 80%);
+  mask-image: radial-gradient(closest-side, #000, transparent 80%);
+  transition: opacity 0.9s;
+}
+.is-spinning .pr-glass::before { opacity: 1; animation: pr-turn 14s linear infinite; }
+.pr-globe {
+  position: absolute;
+  inset: 0;
+  -webkit-mask-image: radial-gradient(13% 33% at 50.25% 49.8%, #000 90%, transparent 100%);
+  mask-image: radial-gradient(13% 33% at 50.25% 49.8%, #000 90%, transparent 100%);
+}
+
+/* light running round the gilt frame while the globe spins */
+.pr-frame-light {
+  position: absolute;
+  left: 50.25%;
+  top: 49.8%;
+  width: 31.5%;
+  height: 78%;
+  translate: -50% -50%;
+  border-radius: 50%;
+  overflow: hidden;
+  opacity: 0;
+  mix-blend-mode: color-dodge;
+  -webkit-mask-image: radial-gradient(50% 50%, transparent 80%, #000 87%, #000 93%, transparent 100%);
+  mask-image: radial-gradient(50% 50%, transparent 80%, #000 87%, #000 93%, transparent 100%);
+  transition: opacity 0.6s;
+}
+.pr-frame-light::before {
+  content: "";
+  position: absolute;
+  inset: -50%;
+  background: conic-gradient(transparent 0 8%, rgba(255, 226, 158, 0.75) 22%, transparent 34% 58%, rgba(255, 226, 158, 0.75) 72%, transparent 84%);
+}
+.is-spinning .pr-frame-light { opacity: 1; }
+.is-spinning .pr-frame-light::before { animation: pr-turn 1.8s linear infinite; }
+.pr-aura {
+  position: absolute;
+  left: 50.25%;
+  top: 49.8%;
+  width: 62%;
+  height: 120%;
+  translate: -50% -50%;
+  opacity: 0;
+  mix-blend-mode: screen;
+  background: radial-gradient(50% 50%, rgba(255, 205, 110, 0.5) 45%, rgba(255, 190, 90, 0.14) 68%, transparent);
+  -webkit-mask-image: radial-gradient(50% 50%, transparent 40%, #000 56%);
+  mask-image: radial-gradient(50% 50%, transparent 40%, #000 56%);
+  transition: opacity 1s;
+}
+.is-spinning .pr-aura { opacity: 1; animation: pr-breathe 1.6s ease-in-out infinite; }
+@keyframes pr-turn { to { transform: rotate(1turn); } }
+@keyframes pr-breathe { 50% { opacity: 0.6; } }
+
+/* ---- the prize being drawn, lower left ---- */
+.pr-caption { position: absolute; left: 4.5vh; bottom: 5vh; width: min(58vh, 31vw); }
+.pr-caption p { font-size: clamp(14px, 2.5vh, 60px); color: #ecd9ae; }
+.pr-caption h2 { font: 700 clamp(22px, 5vh, 120px)/1.28 Trirong, serif; overflow-wrap: break-word; }
+.pr-caption .pr-caption-state { margin-top: 0.4vh; color: #cfc6e2; font-size: clamp(13px, 2.2vh, 52px); }
+
+.pr-offline {
+  position: absolute;
+  top: 2vh;
+  left: 50%;
+  translate: -50% 0;
+  z-index: 10000;
+  padding: 0.4em 1.2em;
+  border-radius: 2em;
+  background: rgba(7, 6, 16, 0.8);
+  font-size: clamp(13px, 1.8vh, 30px);
+}
+
+/* ---- the winner ---- */
+.pr-win {
+  /* Size of everything written on this screen: 1 is the original, smaller for a bigger wall */
+  --text: 0.7;
+  --u: calc(1vh * var(--text));
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4vh;
+  overflow: hidden;
+  padding: 4vh 4vw;
+  background: radial-gradient(75% 70% at 50% 45%, rgba(58, 36, 92, 0.93), rgba(20, 13, 42, 0.97) 55%, #07060f);
+  text-align: center;
+  animation: pr-in 0.35s ease-out both;
+}
+.pr-win-rays {
+  position: absolute;
+  left: 50%;
+  top: 45%;
+  width: 190vmax;
+  height: 190vmax;
+  margin: -95vmax;
+  background: repeating-conic-gradient(rgba(255, 219, 140, 0.07) 0 3deg, transparent 8deg 15deg);
+  -webkit-mask-image: radial-gradient(closest-side, #000, transparent 62%);
+  mask-image: radial-gradient(closest-side, #000, transparent 62%);
+  animation: pr-turn 120s linear infinite;
+}
+.pr-win-flash {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 50% 45%, #fff8e2, rgba(255, 214, 130, 0.7) 30%, transparent 70%);
+  animation: pr-flash 0.9s ease-out both;
+  pointer-events: none;
+}
+@keyframes pr-flash { from { opacity: 1; } to { opacity: 0; transform: scale(1.5); } }
+@keyframes pr-in { from { opacity: 0; } }
+@keyframes pr-rise { from { opacity: 0; transform: translateY(2.4vh); } }
+/* gold leaf thins out behind the words, so nothing hides a name or a number */
+.pr-leaf {
+  -webkit-mask-image: radial-gradient(46% 42% at 50% 52%, rgba(0, 0, 0, 0.16) 60%, #000 100%);
+  mask-image: radial-gradient(46% 42% at 50% 52%, rgba(0, 0, 0, 0.16) 60%, #000 100%);
+}
+.pr-win-body { position: relative; width: 100%; }
+.pr-win-img {
+  height: calc(var(--u) * 25);
+  max-width: 50vw;
+  object-fit: contain;
+  filter: drop-shadow(0 calc(var(--u) * 2) calc(var(--u) * 2.4) rgba(0, 0, 0, 0.5));
+  animation: pr-rise 0.8s 0.5s ease-out both;
+}
+.pr-win-congrats { font-size: calc(var(--u) * 4); color: #f3e3bb; animation: pr-rise 0.7s 0.15s ease-out both; }
+.pr-win .pr-win-name {
+  font-family: Trirong, serif;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+  filter: drop-shadow(0 calc(var(--u) * 0.5) calc(var(--u) * 2.4) rgba(255, 190, 90, 0.35));
+  animation: pr-name 0.9s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+@keyframes pr-name { from { opacity: 0; transform: scale(1.35); } }
+.pr-win-unit { margin-top: calc(var(--u) * 1); font-size: calc(var(--u) * 3.2); color: #d9cfec; animation: pr-rise 0.7s 0.45s ease-out both; }
+.pr-ornament { display: block; width: min(calc(var(--u) * 80), 70vw); margin: calc(var(--u) * 1.6) auto; animation: pr-rise 0.7s 0.55s ease-out both; }
+.pr-win .pr-win-prize { font: 600 calc(var(--u) * 5)/1.35 Trirong, serif; color: #fff6dd; animation: pr-rise 0.7s 0.65s ease-out both; }
+.pr-win-count { margin-top: calc(var(--u) * 0.8); font-size: calc(var(--u) * 2.8); color: #e9c983; white-space: pre-wrap; animation: pr-rise 0.7s 0.75s ease-out both; }
+.pr-win-roll { position: relative; max-width: 90vw; animation: pr-rise 0.7s 0.95s ease-out both; }
+.pr-win-roll p { font-size: calc(var(--u) * 2.1); color: #b9aed2; }
+.pr-root .pr-win-roll ol { display: flex; flex-wrap: wrap; justify-content: center; gap: calc(var(--u) * 1) calc(var(--u) * 4); margin-top: calc(var(--u) * 0.8); list-style: none; }
+.pr-win-roll li { display: flex; align-items: center; gap: calc(var(--u) * 1.1); font-size: calc(var(--u) * 2.9); color: #ede4fa; white-space: nowrap; }
+.pr-win-roll b {
+  display: grid;
+  place-items: center;
+  min-width: calc(var(--u) * 3.6);
+  height: calc(var(--u) * 3.6);
+  border: 1px solid #b98f45;
+  border-radius: calc(var(--u) * 2);
+  color: #f3d58f;
+  font-size: calc(var(--u) * 2.1);
+  font-weight: 500;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pr-root *, .pr-root *::before { animation: none !important; }
+  .pr-win-flash { display: none; }
+}

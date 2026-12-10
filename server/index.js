@@ -4,6 +4,9 @@ import cors from "cors";
 import dotenv from "dotenv";
 import { WebSocketServer } from "ws";
 import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
 
 dotenv.config();
 
@@ -23,11 +26,19 @@ const SHEET_ID = process.env.SHEET_ID;
 const SHEET_PARTICIPANTS = process.env.SHEET_PARTICIPANTS || "Participants";
 const SHEET_PRIZES = process.env.SHEET_PRIZES || "Prizes";
 const SHEET_WINNERS = process.env.SHEET_WINNERS || "winners_log";
+// The registration site's export link (it carries a key: keep it in .env / Render, never in the client).
+// When set, the people in the draw come from there instead of the Participants tab.
+const PARTICIPANTS_URL = (process.env.PARTICIPANTS_URL || "").trim();
+// The private sheet (extras/winners-store.gs) that holds winners and prizes. When set, the old public sheet isn't used.
+const STORE_URL = (process.env.STORE_URL || "").trim();
+const STORE_KEY = (process.env.STORE_KEY || "").trim();
+// Only winners logged from this day on count as "already won": earlier rows belong to a past event.
+const WINNERS_SINCE = Date.parse(process.env.WINNERS_SINCE || "2026-12-01");
 const WRITE_WEBAPP_URL = (process.env.WRITE_WEBAPP_URL || "").trim();
 const RNG_SALT = (process.env.RNG_SALT || "").trim();
 
-if (!SHEET_ID) {
-  console.error("Missing SHEET_ID in .env");
+if (!SHEET_ID && !STORE_URL) {
+  console.error("Missing SHEET_ID (or STORE_URL) in .env");
   process.exit(1);
 }
 
@@ -69,6 +80,37 @@ async function fetchGViz(sheetName) {
   const m = txt.match(/setResponse\((.*)\);?\s*$/s);
   if (!m) throw new Error("Invalid GViz response");
   return JSON.parse(m[1]);
+}
+
+// ---- Registration site (people who checked in and may win) ----
+const FEED_COLUMNS = ["id", "name", "team", "department", "eligible"];
+async function fetchRegistered() {
+  const res = await fetch(PARTICIPANTS_URL, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`registration HTTP ${res.status}`);
+  const json = await res.json();
+  if (!json?.ok || !Array.isArray(json.items)) throw new Error("registration: unexpected response");
+  // same columns as the Participants tab, so everything downstream works the same for both
+  const rows = json.items.map((p) => ({
+    id: String(p.emp_code || (p.reg_no ? `REG-${p.reg_no}` : "")).trim(),
+    name: String(p.name || "").trim(),
+    team: String(p.team || "").trim(),
+    department: "",
+    eligible: p.in_draw ?? true,
+  }));
+  return { columns: FEED_COLUMNS, rows };
+}
+
+// ---- Private sheet ----
+async function store(action, payload = {}) {
+  const res = await fetch(STORE_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...payload, action, key: STORE_KEY }),
+    signal: AbortSignal.timeout(30_000), // Apps Script can take a while to wake up; nothing on screen waits for it
+  });
+  const json = await res.json().catch(() => null);
+  if (!json?.ok) throw new Error(`private sheet: ${json?.error || `HTTP ${res.status}`}`);
+  return json;
 }
 
 function gvizToRows(gvizJson) {
@@ -125,9 +167,15 @@ async function getCached(kind, loader) {
 }
 
 const loaders = {
-  participants: async () => gvizToRows(await fetchGViz(SHEET_PARTICIPANTS)),
-  prizes: async () => gvizToRows(await fetchGViz(SHEET_PRIZES)),
-  winners: async () => gvizToRows(await fetchGViz(SHEET_WINNERS)),
+  participants: async () =>
+    PARTICIPANTS_URL ? fetchRegistered() : gvizToRows(await fetchGViz(SHEET_PARTICIPANTS)),
+  prizes: async () => {
+    if (!STORE_URL) return gvizToRows(await fetchGViz(SHEET_PRIZES));
+    const rows = (await store("read")).prizes;
+    return { columns: Object.keys(rows[0] || {}), rows };
+  },
+  // with the private sheet, state.prizeWinners already holds every winner of this event
+  winners: async () => (STORE_URL ? { columns: [], rows: [] } : gvizToRows(await fetchGViz(SHEET_WINNERS))),
 };
 
 /** Fetch the sheets again in the background (not waited for). */
@@ -139,6 +187,16 @@ function warm(...kinds) {
 
 // ---- Optional write-back via Apps Script Web App ----
 async function writeBack(action, payload) {
+  if (STORE_URL) {
+    if (action !== "add_prize") return { ok: false, reason: "winners are saved by the draw itself" };
+    try {
+      await store("add_prize", { row: payload?.row });
+      await loadFresh("prizes", loaders.prizes);
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, reason: e.message };
+    }
+  }
   if (!WRITE_WEBAPP_URL) return { ok: false, reason: "WRITE_WEBAPP_URL not set" };
 
   const url = `${WRITE_WEBAPP_URL}?action=${encodeURIComponent(action)}`;
@@ -159,7 +217,7 @@ async function writeBack(action, payload) {
 const writeQueue = [];
 let writing = false;
 function queueWrite(action, payload) {
-  if (!WRITE_WEBAPP_URL) return;
+  if (STORE_URL || !WRITE_WEBAPP_URL) return;
   writeQueue.push({ action, payload, tries: 0 });
   drainWrites();
 }
@@ -195,6 +253,16 @@ app.get("/api/sheets/participants", async (req, res) => {
   try {
     const data = await getCached("participants", loaders.participants);
     res.json({ ok: true, ...data });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e?.message || e) });
+  }
+});
+
+// how many people are left to draw from, so Admin can warn before START
+app.get("/api/draw-status", async (req, res) => {
+  try {
+    const { total, eligible } = await eligiblePeople({ eligibleKey: "eligible" });
+    res.json({ ok: true, total, left: eligible.length });
   } catch (e) {
     res.status(500).json({ ok: false, error: String(e?.message || e) });
   }
@@ -249,6 +317,89 @@ const state = {
   },
 };
 
+// Winners are also kept in a file, so a restart doesn't put people who already won back in the draw.
+// (On Render's disk this survives a crash, not a redeploy or sleep: winners_log covers those, via WRITE_WEBAPP_URL.)
+const WINNERS_FILE =
+  process.env.WINNERS_FILE || path.join(path.dirname(fileURLToPath(import.meta.url)), "data", "winners.json");
+let savedWinners = "{}";
+try {
+  savedWinners = fs.readFileSync(WINNERS_FILE, "utf8");
+  state.prizeWinners = JSON.parse(savedWinners);
+} catch (e) {
+  if (e.code !== "ENOENT") console.error("[winners] could not read the saved winners:", e.message);
+}
+function saveWinners() {
+  const now = JSON.stringify(state.prizeWinners);
+  if (now === savedWinners) return;
+  try {
+    fs.mkdirSync(path.dirname(WINNERS_FILE), { recursive: true });
+    fs.writeFileSync(`${WINNERS_FILE}.tmp`, now);
+    fs.renameSync(`${WINNERS_FILE}.tmp`, WINNERS_FILE); // whole file or nothing, even if the power goes
+    savedWinners = now;
+  } catch (e) {
+    console.error("[winners] could not save:", e.message);
+  }
+}
+
+// ---- Winners in the private sheet ----
+// The whole list is written each time, so a retry can't add anyone twice and a removal in Admin carries over too.
+// Nothing is written until the sheet has been read once: a server that just started must not wipe it.
+let storeRead = false;
+let storeWritten = null; // what the sheet holds, as JSON
+let storeBusy = false;
+const winnerRows = () =>
+  Object.entries(state.prizeWinners).flatMap(([prize_id, list]) =>
+    list.map((w) => ({
+      at: w.at || "",
+      prize_id,
+      prize_name: w.prize_name || "",
+      participant_id: w.participant_id || "",
+      name: w.name || "",
+      team: w.team || "",
+    }))
+  );
+function setUnsaved(v) {
+  if (!!state.unsaved === v) return;
+  state.unsaved = v; // Admin warns the operator
+  broadcast(wss, { type: "STATE", payload: state });
+}
+async function syncStore() {
+  if (!STORE_URL || storeBusy) return;
+  storeBusy = true;
+  for (let tries = 0; ; ) {
+    try {
+      if (!storeRead) {
+        const { winners, prizes } = await store("read");
+        cache.prizes = { at: Date.now(), data: { columns: Object.keys(prizes[0] || {}), rows: prizes } };
+        // add to what we have (the local file, or a draw made while the sheet was slow) rather than replace it
+        const have = new Set(winnerRows().map((w) => `${w.prize_id}|${normalizeKey(w.participant_id)}`));
+        const all = {};
+        for (const { prize_id, ...w } of winners) {
+          if (!have.has(`${prize_id}|${normalizeKey(w.participant_id)}`)) (all[prize_id] ||= []).push(w);
+        }
+        for (const [id, list] of Object.entries(state.prizeWinners)) all[id] = [...(all[id] || []), ...list];
+        state.prizeWinners = all;
+        storeWritten = JSON.stringify(winners);
+        storeRead = true;
+        if (spinPhase === "idle") broadcast(wss, { type: "STATE", payload: state });
+        else saveWinners();
+      }
+      const rows = winnerRows();
+      const now = JSON.stringify(rows);
+      if (now === storeWritten) break;
+      await store("save_winners", { rows });
+      storeWritten = now;
+      tries = 0;
+    } catch (e) {
+      console.warn("[store]", e?.message || e);
+      if (++tries >= 2) setUnsaved(true);
+      await new Promise((r) => setTimeout(r, Math.min(15_000, 1000 * 2 ** tries)));
+    }
+  }
+  storeBusy = false;
+  setUnsaved(false);
+}
+
 // "idle" → START → "spinning" → STOP → "stopping" → "idle". Commands that don't fit the phase are ignored.
 let spinPhase = "idle";
 
@@ -259,6 +410,8 @@ function sendState(ws) {
 }
 
 function broadcast(wss, msg) {
+  saveWinners(); // every change to the winners is followed by a broadcast
+  if (storeRead) void syncStore();
   const s = JSON.stringify(msg);
   for (const client of wss.clients) {
     if (client.readyState === 1) client.send(s);
@@ -283,15 +436,24 @@ function firstKey(obj, keys) {
   return "";
 }
 
-async function computeWinner({ mapping, prizeId }) {
+/** When a winners_log row was written: ISO text, or GViz's "Date(2026,2,20,11,38,29)" (months from 0). */
+function rowTime(row) {
+  const v = String(row?.ts ?? "").trim();
+  const g = v.match(/^Date\(([\d,\s]+)\)$/);
+  return g ? new Date(...g[1].split(",").map(Number)).getTime() : Date.parse(v);
+}
+
+// People who won but didn't come up for the prize. Kept beside the real prizes so they stay out of the draw, and are
+// saved and restored the same way.
+const ABSENT = "absent";
+
+/** Everyone who can still win, from the lists in memory. */
+async function eligiblePeople(mapping) {
   const p = await getCached("participants", loaders.participants);
   // the winners sheet is a backup for exclusion; if it can't be read right now, the in-memory list still applies
   const winnerSheet = await getCached("winners", loaders.winners).catch(() => ({ rows: [] }));
-
   const idKey = mapping?.idKey || "id";
   const nameKey = mapping?.nameKey || "name";
-  const teamKey = mapping?.teamKey || "";
-  const deptKey = mapping?.deptKey || "";
   const eligibleKey = mapping?.eligibleKey || "";
 
   // ✅ แยก set ระหว่าง id และ name ป้องกันการ cross-match ผิดพลาด
@@ -300,6 +462,7 @@ async function computeWinner({ mapping, prizeId }) {
 
   // 1) จากชีต winners_log (persistent — รองรับ server restart)
   (winnerSheet.rows || []).forEach((row) => {
+    if (rowTime(row) < WINNERS_SINCE) return; // past event (a row with no readable date still counts)
     const pid  = normalizeKey(firstKey(row, ["participant_id", "participantId", idKey]));
     const nm   = normalizeKey(firstKey(row, ["name", nameKey]));
     if (pid) excludedIds.add(pid);
@@ -335,6 +498,21 @@ async function computeWinner({ mapping, prizeId }) {
 
     return true;
   });
+  return { total: (p.rows || []).length, eligible };
+}
+
+async function computeWinner({ mapping, prizeId }) {
+  // START asked for the newest people. If STOP came before they arrived, give them a moment so nobody who just
+  // registered is left out; after that, or if the site is down, draw from the last list we have.
+  if (inflight.participants && cache.participants.data) {
+    await Promise.race([inflight.participants.catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
+  }
+  const { eligible } = await eligiblePeople(mapping);
+
+  const idKey = mapping?.idKey || "id";
+  const nameKey = mapping?.nameKey || "name";
+  const teamKey = mapping?.teamKey || "";
+  const deptKey = mapping?.deptKey || "";
 
   if (!eligible.length) return null;
 
@@ -375,10 +553,13 @@ async function computeWinner({ mapping, prizeId }) {
 const server = app.listen(PORT, () => {
   console.log(`[server] listening on :${PORT}`);
   console.log(`[server] ALLOWED_ORIGINS=${ALLOWED_ORIGINS.join(",") || "(none)"}`);
-  console.log(`[server] SHEET_ID=${SHEET_ID}`);
+  console.log(`[server] winners and prizes: ${STORE_URL ? "private sheet" : `SHEET_ID=${SHEET_ID}`}`);
+  console.log(`[server] participants from ${PARTICIPANTS_URL ? "registration site" : `sheet tab ${SHEET_PARTICIPANTS}`}`);
   console.log(`[server] WRITE_WEBAPP_URL=${WRITE_WEBAPP_URL ? "set" : "(not set)"} (optional)`);
   // load the sheets now, so the first draw doesn't wait for them
-  warm("participants", "prizes", "winners");
+  warm("participants", "winners");
+  if (STORE_URL) void syncStore();
+  else warm("prizes");
 });
 
 process.on("unhandledRejection", (e) => console.error("[server] unhandled rejection:", e));
@@ -494,6 +675,8 @@ wss.on("connection", (ws) => {
 
       // ✅ บันทึกผู้ชนะในรายรางวัล (รองรับ qty > 1)
       if (winner && prizeId) {
+        winner.at = new Date().toLocaleString("sv-SE", { timeZone: "Asia/Bangkok" });
+        winner.prize_name = String(state.prize?.prize_name ?? state.prize?.name ?? "").trim();
         if (!state.prizeWinners[prizeId]) state.prizeWinners[prizeId] = [];
         state.prizeWinners[prizeId].push(winner);
       }
@@ -524,7 +707,10 @@ wss.on("connection", (ws) => {
       const prizeId = String(payload?.prizeId ?? "").trim();
       const idx = Number(payload?.idx ?? -1);
       if (prizeId && state.prizeWinners[prizeId] && idx >= 0 && idx < state.prizeWinners[prizeId].length) {
-        state.prizeWinners[prizeId].splice(idx, 1);
+        const [gone] = state.prizeWinners[prizeId].splice(idx, 1);
+        if (payload?.absent && prizeId !== ABSENT) {
+          (state.prizeWinners[ABSENT] ||= []).push({ ...gone, prize_name: `ไม่มารับ: ${gone.prize_name || prizeId}` });
+        }
         if (state.prizeWinners[prizeId].length === 0) {
           delete state.prizeWinners[prizeId];
         }

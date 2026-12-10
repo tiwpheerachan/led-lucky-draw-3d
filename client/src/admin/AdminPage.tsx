@@ -1,37 +1,41 @@
-// client/src/pages/AdminPage.tsx
+// client/src/admin/AdminPage.tsx
+// Operator console for the draw. One screen, one flow: pick a prize → START → STOP → next.
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import "@fontsource/kanit/400.css";
+import "@fontsource/kanit/500.css";
+import "@fontsource/kanit/600.css";
+import "@fontsource/trirong/700.css";
+import "./admin.css";
 import { realtime } from "../shared/ws";
-import { getJSON, SheetPayload, Prize, RealtimeState, SERVER_HTTP } from "../shared/api";
+import {
+  getJSON,
+  resolvePrizeImage,
+  REVEAL_MS,
+  safeStr,
+  unitOf,
+  winnerName,
+  SheetPayload,
+  Prize,
+  RealtimeState,
+  SERVER_HTTP,
+  Winner,
+} from "../shared/api";
 
 /* =========================
    Helpers
 ========================= */
-function safeStr(v: any) {
-  return String(v ?? "").trim();
+const idOf = (p: Prize | null | undefined) => safeStr(p?.prize_id ?? p?.id);
+const nameOf = (p: Prize | null | undefined) => safeStr(p?.prize_name || p?.name) || "ไม่มีชื่อรางวัล";
+const qtyOf = (p: Prize | null | undefined) => Math.max(1, parseInt(safeStr(p?.qty), 10) || 1);
+
+function isActive(p: Prize) {
+  const a = safeStr(p.active).toLowerCase();
+  return !a || !["false", "0", "no", "n", "x", "ปิด"].includes(a);
 }
-function uniq(xs: string[]) {
-  return Array.from(new Set(xs.filter(Boolean)));
-}
-function isActiveRow(p: any) {
-  const a = safeStr((p as any)?.active);
-  if (!a) return true;
-  return !["false", "0", "no", "n", "x", "ปิด"].includes(a.toLowerCase());
-}
-function isLikelyUrl(s: string) {
-  return /^https?:\/\//i.test(s) || s.startsWith("/");
-}
-function prettyServerLabel() {
-  try {
-    const u = new URL(SERVER_HTTP);
-    return `${u.protocol}//${u.host}`;
-  } catch {
-    return SERVER_HTTP;
-  }
+function clamp01(n: number) {
+  return Number.isNaN(n) ? 0 : Math.max(0, Math.min(1, n));
 }
 
-/* =========================
-   Sound
-========================= */
 const SOUND = {
   click: "/sounds/ui-click.mp3",
   previewOn: "/sounds/ui-preview-on.mp3",
@@ -41,53 +45,26 @@ const SOUND = {
   reset: "/sounds/ui-reset.mp3",
 };
 
-function clamp01(n: number) {
-  if (Number.isNaN(n)) return 0;
-  return Math.max(0, Math.min(1, n));
-}
+/** The big button does START, STOP and "next prize" in the same spot, so after each change it ignores
+ *  presses for a moment: a double click must not start a draw and stop it straight away. */
+const GUARD_MS = 1200;
 
-/* =========================
-   Field
-========================= */
-function Field({
-  label,
-  hint,
-  children,
-  full,
-}: {
-  label: string;
-  hint?: string;
-  children: React.ReactNode;
-  full?: boolean;
-}) {
-  return (
-    <div style={{ ...S.field, ...(full ? S.fieldFull : null) }}>
-      <div style={S.fieldTop}>
-        <div style={S.label}>{label}</div>
-        {hint ? <div style={S.hint}>{hint}</div> : null}
-      </div>
-      {children}
-    </div>
-  );
-}
+/** Where the server keeps winners who didn't come up for their prize. */
+const ABSENT = "absent";
 
-/* =========================
-   Types
-========================= */
-type Mapping = {
-  idKey: string;
-  nameKey: string;
-  teamKey: string;
-  deptKey: string;
-  eligibleKey: string;
-};
+type Mapping = { idKey: string; nameKey: string; teamKey: string; deptKey: string; eligibleKey: string };
+const DEFAULT_MAPPING: Mapping = { idKey: "id", nameKey: "name", teamKey: "", deptKey: "", eligibleKey: "" };
 
-const DEFAULT_MAPPING: Mapping = {
-  idKey: "id",
-  nameKey: "name",
-  teamKey: "",
-  deptKey: "",
-  eligibleKey: "",
+type Filter = "all" | "todo" | "done";
+type Confirm = {
+  title: string;
+  body: string;
+  action: string;
+  run: () => void;
+  /** a second way to do it */
+  alt?: { action: string; run: () => void };
+  /** a word to type first, for what must never happen by accident */
+  typed?: string;
 };
 
 /* =========================
@@ -96,1117 +73,724 @@ const DEFAULT_MAPPING: Mapping = {
 export default function AdminPage() {
   const [connected, setConnected] = useState(false);
   const [state, setState] = useState<RealtimeState | null>(null);
-
-  const [pCols, setPCols] = useState<string[]>([]);
-  const [mapping, setMapping] = useState<Mapping>(() => {
-    const raw = localStorage.getItem("ld_mapping");
-    return raw ? { ...DEFAULT_MAPPING, ...JSON.parse(raw) } : DEFAULT_MAPPING;
-  });
-  const [operator, setOperator] = useState<string>(() => localStorage.getItem("ld_operator") || "");
-
   const [prizes, setPrizes] = useState<Prize[]>([]);
-  const [selectedPrizeId, setSelectedPrizeId] = useState<string>("");
-
-  // ✅ prizeWinners อ่านจาก server state โดยตรง (ไม่เก็บ localStorage อีกต่อไป)
-
-  // catalog filters
-  const [qPrize, setQPrize] = useState("");
-  const [showInactive, setShowInactive] = useState(true);
-
-  // Add Prize (Dropdown)
+  const [loadStatus, setLoadStatus] = useState<"loading" | "ok" | "error">("loading");
+  const [filter, setFilter] = useState<Filter>("all");
+  const [query, setQuery] = useState("");
   const [addOpen, setAddOpen] = useState(false);
-  const [apId, setApId] = useState("");
-  const [apName, setApName] = useState("");
-  const [apImg, setApImg] = useState("");
-  const [apQty, setApQty] = useState("1");
-  const [apActive, setApActive] = useState("TRUE");
-  const [apPriority, setApPriority] = useState("");
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [typed, setTyped] = useState("");
+  useEffect(() => setTyped(""), [confirm]);
+  const [noWinner, setNoWinner] = useState(false);
+  // the LED globe is slowing down and the audience hasn't seen the winner yet
+  const [revealing, setRevealing] = useState(false);
 
-  // Sound controls
-  const [soundOn, setSoundOn] = useState<boolean>(() => {
-    const raw = localStorage.getItem("ld_sound_on");
-    if (raw === null) return true;
-    return raw === "true";
+  const [mapping, setMapping] = useState<Mapping>(() => {
+    try {
+      return { ...DEFAULT_MAPPING, ...JSON.parse(localStorage.getItem("ld_mapping") || "{}") };
+    } catch {
+      return DEFAULT_MAPPING;
+    }
   });
-  const [volume, setVolume] = useState<number>(() => {
-    const raw = Number(localStorage.getItem("ld_sound_volume") ?? "0.7");
-    return clamp01(raw);
-  });
+  const operator = localStorage.getItem("ld_operator") || "Admin";
 
-  const audioRef = useRef<Record<string, HTMLAudioElement | null>>({});
-  const lastSpinningRef = useRef<boolean>(false);
-  // ✅ ref เก็บ selectedPrizeId ล่าสุด — ใช้ใน closure ของ realtime.on
-  const selectedPrizeIdRef = useRef<string>("");
+  const mainBtn = useRef<HTMLButtonElement>(null);
+  const lastPrizeId = useRef("");
 
-  const selectedPrize = useMemo(() => {
-    const byId = prizes.find((p: any) => safeStr(p.prize_id || p.id) === selectedPrizeId);
-    return byId || null;
-  }, [prizes, selectedPrizeId]);
-
-  const selectedPrizeIndex = useMemo(() => {
-    if (!selectedPrizeId) return null;
-    const idx = prizes.findIndex((p: any) => safeStr(p.prize_id || p.id) === selectedPrizeId);
-    return idx >= 0 ? idx + 1 : null;
-  }, [prizes, selectedPrizeId]);
-
-  const isSpinning = !!state?.spinning;
-
-  // START/STOP lock: set the moment a button is pressed, cleared when the server answers (or after a few
-  // seconds, in case the connection drops), so a double click can't send the command twice.
-  const [pending, setPending] = useState<null | "start" | "stop">(null);
-  const pendingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  function lockFor(kind: "start" | "stop") {
-    setPending(kind);
-    if (pendingTimer.current) clearTimeout(pendingTimer.current);
-    pendingTimer.current = setTimeout(() => setPending(null), 6000);
-  }
-  function unlock() {
-    if (pendingTimer.current) clearTimeout(pendingTimer.current);
-    pendingTimer.current = null;
-    setPending(null);
-  }
-  const previewOpen = !!state?.ui?.showPrizePreview;
-
-  // ✅ sync ref ทุกครั้งที่ selectedPrizeId เปลี่ยน
-  useEffect(() => {
-    selectedPrizeIdRef.current = selectedPrizeId;
-  }, [selectedPrizeId]);
-
-  useEffect(() => {
-    localStorage.setItem("ld_sound_on", String(!!soundOn));
-  }, [soundOn]);
-  useEffect(() => {
-    localStorage.setItem("ld_sound_volume", String(clamp01(volume)));
-    const map = audioRef.current || {};
-    Object.values(map).forEach((a) => {
-      try { if (a) a.volume = clamp01(volume); } catch {}
-    });
-  }, [volume]);
-
-  useEffect(() => {
-    const map: Record<string, HTMLAudioElement> = {};
-    (Object.keys(SOUND) as Array<keyof typeof SOUND>).forEach((k) => {
-      try {
-        const a = new Audio(SOUND[k]);
-        a.preload = "auto";
-        a.volume = clamp01(volume);
-        map[k] = a;
-      } catch {}
-    });
-    audioRef.current = map;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
+  /* ---- sound ---- */
+  const [soundOn, setSoundOn] = useState(() => localStorage.getItem("ld_sound_on") !== "false");
+  const [volume, setVolume] = useState(() => clamp01(Number(localStorage.getItem("ld_sound_volume") ?? "0.7")));
+  useEffect(() => localStorage.setItem("ld_sound_on", String(soundOn)), [soundOn]);
+  useEffect(() => localStorage.setItem("ld_sound_volume", String(volume)), [volume]);
   function playSound(name: keyof typeof SOUND) {
     if (!soundOn) return;
-    const base = audioRef.current?.[name];
-    if (!base) return;
     try {
-      const a = base.cloneNode(true) as HTMLAudioElement;
-      a.volume = clamp01(volume);
-      a.currentTime = 0;
+      const a = new Audio(SOUND[name]);
+      a.volume = volume;
       void a.play().catch(() => {});
     } catch {}
   }
 
-  /* =========================
-     Realtime connect
-  ========================= */
+  /* ---- lock: from a press until the server answers, then a short guard ---- */
+  const [locked, setLocked] = useState(false);
+  const lockTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  function lockFor(ms: number) {
+    setLocked(true);
+    if (lockTimer.current) clearTimeout(lockTimer.current);
+    lockTimer.current = setTimeout(() => setLocked(false), ms);
+  }
+
+  /* ---- realtime ---- */
   useEffect(() => {
     realtime.connect();
+    let revealTimer: ReturnType<typeof setTimeout> | undefined;
     const off = realtime.on((msg) => {
       if (msg.type === "CONNECTED") setConnected(true);
       if (msg.type === "DISCONNECTED") setConnected(false);
-      if (msg.type === "STATE") {
-        setState(msg.payload);
-        unlock();
-      }
+      if (msg.type === "STATE") setState(msg.payload);
       if (msg.type === "STARTED") {
         setState(msg.payload);
-        unlock();
+        setNoWinner(false);
+        clearTimeout(revealTimer);
+        setRevealing(false);
+        lockFor(GUARD_MS);
       }
       if (msg.type === "STOPPING") {
         setState(msg.payload);
-        unlock();
-        // prizeWinners อัปเดตอัตโนมัติผ่าน STATE payload จาก server
+        const won = !!msg.payload?.winner;
+        setNoWinner(!won);
+        setRevealing(won);
+        if (won) revealTimer = setTimeout(() => setRevealing(false), REVEAL_MS);
+        lockFor(won ? REVEAL_MS + GUARD_MS : GUARD_MS);
       }
     });
-    return off;
+    return () => {
+      off();
+      clearTimeout(revealTimer);
+      if (lockTimer.current) clearTimeout(lockTimer.current);
+    };
   }, []);
 
+  /* ---- how many people are in the draw; they keep registering, so look again now and then ---- */
+  const [people, setPeople] = useState<{ total: number; left: number } | null>(null);
+  const nobodyLeft = people?.left === 0;
+  const winnersKey = JSON.stringify(Object.values(state?.prizeWinners ?? {}).map((ws) => ws.length));
   useEffect(() => {
-    // start/stop sounds play on the button press (pressStart / pressStop), not again here
-    lastSpinningRef.current = !!state?.spinning;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state?.spinning]);
+    let live = true;
+    const load = () =>
+      getJSON<{ ok: boolean; total: number; left: number }>("/api/draw-status")
+        .then((s) => live && s.ok && setPeople({ total: s.total, left: s.left }))
+        .catch(() => {});
+    void load();
+    // nobody left blocks START, so notice a latecomer quickly
+    const every = setInterval(load, nobodyLeft ? 4_000 : 20_000);
+    return () => {
+      live = false;
+      clearInterval(every);
+    };
+  }, [winnersKey, nobodyLeft]);
 
-  /* =========================
-     Load participants cols
-  ========================= */
+  /* ---- sheets ---- */
   useEffect(() => {
     (async () => {
       const p = await getJSON<SheetPayload>("/api/sheets/participants").catch(() => null);
-      if (p?.ok) {
-        setPCols(p.columns || []);
-        setMapping((prev) => {
-          const cols = p.columns || [];
-          const nameGuess = prev.nameKey && cols.includes(prev.nameKey) ? prev.nameKey : cols.find((c) => /name|ชื่อ/i.test(c)) || prev.nameKey;
-          const idGuess = prev.idKey && cols.includes(prev.idKey) ? prev.idKey : cols.find((c) => /^id$|participant/i.test(c)) || prev.idKey;
-          const teamGuess = prev.teamKey && cols.includes(prev.teamKey) ? prev.teamKey : cols.find((c) => /team|ทีม/i.test(c)) || prev.teamKey;
-          const deptGuess = prev.deptKey && cols.includes(prev.deptKey) ? prev.deptKey : cols.find((c) => /dept|department|ฝ่าย|แผนก/i.test(c)) || prev.deptKey;
-          const eligGuess = prev.eligibleKey && cols.includes(prev.eligibleKey) ? prev.eligibleKey : cols.find((c) => /eligible|สิทธิ|allow/i.test(c)) || prev.eligibleKey;
-          const next = { ...prev, nameKey: nameGuess, idKey: idGuess, teamKey: teamGuess, deptKey: deptGuess, eligibleKey: eligGuess };
-          localStorage.setItem("ld_mapping", JSON.stringify(next));
-          return next;
-        });
-        setOperator((prev) => {
-          if (safeStr(prev)) return prev;
-          const next = "Admin";
-          localStorage.setItem("ld_operator", next);
-          return next;
-        });
-      }
+      if (!p?.ok) return;
+      const cols = p.columns || [];
+      const pick = (cur: string, re: RegExp) => (cur && cols.includes(cur) ? cur : cols.find((c) => re.test(c)) || cur);
+      setMapping((prev) => {
+        const next = {
+          nameKey: pick(prev.nameKey, /name|ชื่อ/i),
+          idKey: pick(prev.idKey, /^id$|participant/i),
+          teamKey: pick(prev.teamKey, /team|ทีม/i),
+          deptKey: pick(prev.deptKey, /dept|department|ฝ่าย|แผนก/i),
+          eligibleKey: pick(prev.eligibleKey, /eligible|สิทธิ|allow/i),
+        };
+        localStorage.setItem("ld_mapping", JSON.stringify(next));
+        return next;
+      });
     })();
   }, []);
 
-  /* =========================
-     Load prizes
-  ========================= */
   async function loadPrizes() {
+    setLoadStatus("loading");
     const r = await getJSON<SheetPayload>("/api/sheets/prizes").catch(() => null);
-    if (!r?.ok) return;
-
-    const rows = (r.rows || []) as Prize[];
-    // ✅ เก็บลำดับตามชีตเดิม — ไม่ sort ใหม่
-    const filtered = showInactive ? rows : rows.filter((p) => isActiveRow(p));
-
-    setPrizes(filtered);
-
-    const still = filtered.some((p: any) => safeStr(p.prize_id || p.id) === selectedPrizeId);
-    if (!still) {
-      const first: any = filtered[0];
-      setSelectedPrizeId(first ? safeStr(first.prize_id || first.id) : "");
-    } else if (!selectedPrizeId) {
-      const first: any = filtered[0];
-      if (first) setSelectedPrizeId(safeStr(first.prize_id || first.id));
+    if (!r?.ok) {
+      setLoadStatus("error");
+      return;
     }
+    setPrizes((r.rows || []) as Prize[]); // sheet order is the running order
+    setLoadStatus("ok");
   }
-
   useEffect(() => {
-    loadPrizes();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showInactive]);
+    void loadPrizes();
+  }, []);
 
-  /* =========================
-     When selected prize -> set + open preview
-  ========================= */
-  useEffect(() => {
-    if (!selectedPrize) return;
-    realtime.send("SET_PRIZE", { prize: selectedPrize });
+  /* ---- what is selected: the server decides, so a refresh or a second admin never moves the LED ---- */
+  const prizeWinners = state?.prizeWinners ?? {};
+  const spinning = !!state?.spinning;
+  const previewOpen = !!state?.ui?.showPrizePreview && !spinning;
+  const selectedId = idOf(state?.prize);
+  const selectedIndex = prizes.findIndex((p) => idOf(p) === selectedId);
+  const selected = selectedIndex >= 0 ? prizes[selectedIndex] : state?.prize ?? null;
+
+  const wonBy = (p: Prize) => prizeWinners[idOf(p)] ?? [];
+  const isFull = (p: Prize) => wonBy(p).length >= qtyOf(p);
+
+  function selectPrize(p: Prize) {
+    if (spinning || revealing) return;
+    lastPrizeId.current = idOf(p);
+    setNoWinner(false);
+    realtime.send("SET_PRIZE", { prize: p });
     realtime.send("SET_UI", {
       ui: {
         showPrizePreview: true,
-        selectedPrizeIndex: selectedPrizeIndex ?? undefined,
+        selectedPrizeIndex: prizes.indexOf(p) + 1,
         previewHint: "เตรียมพร้อม… กด START เพื่อเริ่มสุ่ม",
       },
     });
     playSound("click");
+    // the spacebar now works the big button
+    mainBtn.current?.focus({ preventScroll: true });
+  }
+
+  useEffect(() => {
+    if (!connected || !state || spinning || !prizes.length) return;
+    if (!state.prize) {
+      // fresh server (first run, or it restarted mid-event): put back the prize we were on
+      const back = prizes.find((p) => idOf(p) === lastPrizeId.current) ?? prizes[0];
+      selectPrize(back);
+      return;
+    }
+    lastPrizeId.current = selectedId;
+    // the sheet was edited (name, qty, picture): give the server the new row
+    if (selectedIndex >= 0 && JSON.stringify(prizes[selectedIndex]) !== JSON.stringify(state.prize)) {
+      realtime.send("SET_PRIZE", { prize: prizes[selectedIndex] });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedPrizeId]);
+  }, [connected, !!state, selectedId, spinning, prizes]);
 
-  function selectPrizeByIndex(i1: number) {
-    const p: any = (prizes as any[])[i1 - 1];
-    if (!p) return;
-    setSelectedPrizeId(safeStr(p.prize_id || p.id));
-    playSound("click");
-  }
+  const winners = selected ? wonBy(selected) : [];
+  const qty = qtyOf(selected);
+  const full = !!selected && winners.length >= qty;
+  const open = prizes.filter(isActive);
+  const nextPrize =
+    open.find((p) => prizes.indexOf(p) > selectedIndex && !isFull(p)) ?? open.find((p) => !isFull(p)) ?? null;
 
-  function closePreview() {
-    realtime.send("SET_UI", { ui: { showPrizePreview: false } });
-    playSound("previewOff");
-  }
+  const totalSeats = open.reduce((n, p) => n + qtyOf(p), 0);
+  const absent = prizeWinners[ABSENT] ?? [];
+  const totalWon = Object.values(prizeWinners).reduce((n, ws) => n + ws.length, 0) - absent.length;
+  const prizesDone = prizes.filter(isFull).length;
 
+  const shown = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return prizes
+      .map((p, i) => ({ p, n: i + 1 }))
+      .filter(({ p, n }) => {
+        if (filter === "todo" && isFull(p)) return false;
+        if (filter === "done" && !isFull(p)) return false;
+        if (!q) return true;
+        return (
+          nameOf(p).toLowerCase().includes(q) ||
+          idOf(p).toLowerCase().includes(q) ||
+          String(n) === q ||
+          wonBy(p).some((w) => winnerName(w).toLowerCase().includes(q))
+        );
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prizes, filter, query, state]);
+
+  useEffect(() => {
+    document.querySelector(".adm-row[aria-current]")?.scrollIntoView({ block: "nearest" });
+  }, [selectedId, prizes.length]);
+
+  /* ---- actions ---- */
   function togglePreview() {
-    const open = !!state?.ui?.showPrizePreview;
     realtime.send("SET_UI", {
       ui: {
-        showPrizePreview: !open,
-        selectedPrizeIndex: selectedPrizeIndex ?? undefined,
+        showPrizePreview: !previewOpen,
+        selectedPrizeIndex: selectedIndex >= 0 ? selectedIndex + 1 : undefined,
         previewHint: "กด START เพื่อเริ่มสุ่ม",
       },
     });
-    playSound(open ? "previewOff" : "previewOn");
+    playSound(previewOpen ? "previewOff" : "previewOn");
   }
 
-  function pressStart() {
-    if (pending || isSpinning) return;
-    lockFor("start");
-    // the server closes the preview itself as the spin starts
-    realtime.send("START_SPIN");
-    playSound("start");
+  const main = !connected
+    ? { kind: "wait", label: "กำลังเชื่อมต่อ", cn: "连接中", sub: "รอสัญญาณจาก server", run: null }
+    : spinning
+    ? {
+        kind: "stop",
+        label: "หยุด",
+        cn: "STOP 停止",
+        sub: "ลูกแก้วจะค่อยๆ หยุด แล้วชื่อขึ้นจอ",
+        run: () => {
+          realtime.send("STOP_SPIN", { mapping, operator });
+          playSound("stop");
+        },
+      }
+    : revealing
+    ? { kind: "wait", label: "ลูกแก้วกำลังหยุด", cn: "", sub: "ชื่อผู้โชคดีกำลังจะขึ้นจอ LED", run: null }
+    : !selected
+    ? { kind: "wait", label: "เลือกรางวัลก่อน", cn: "", sub: "กดรางวัลจากรายการ", run: null }
+    : !full && nobodyLeft
+    ? {
+        kind: "wait",
+        label: people?.total ? "ไม่เหลือคนให้สุ่ม" : "ยังไม่มีคนลงทะเบียน",
+        cn: "",
+        sub: people?.total ? "ทุกคนที่ลงทะเบียนได้รางวัลหรือถูกตัดสิทธิ์แล้ว" : "มีคนลงทะเบียนแล้วปุ่มจะกดได้เอง",
+        run: null,
+      }
+    : !full
+    ? {
+        kind: "start",
+        label: "เริ่มสุ่ม",
+        cn: "START 开始",
+        sub: qty > 1 ? `ผู้ชนะคนที่ ${winners.length + 1} จาก ${qty}` : "รางวัลนี้มีผู้ชนะ 1 คน",
+        run: () => {
+          realtime.send("START_SPIN");
+          playSound("start");
+        },
+      }
+    : nextPrize
+    ? {
+        kind: "next",
+        label: "รางวัลถัดไป",
+        cn: "下一个",
+        sub: `${prizes.indexOf(nextPrize) + 1}. ${nameOf(nextPrize)}`,
+        run: () => selectPrize(nextPrize),
+      }
+    : { kind: "wait", label: "สุ่มครบทุกรางวัลแล้ว", cn: "", sub: `ผู้ชนะทั้งหมด ${totalWon} คน`, run: null };
+
+  const mainOff = locked || !main.run;
+  function pressMain() {
+    if (mainOff || !main.run) return;
+    // START/STOP: hold until the server answers, or 6 s if the connection drops
+    lockFor(main.kind === "next" ? GUARD_MS : 6000);
+    main.run();
   }
 
-  function pressStop() {
-    if (pending || !isSpinning) return;
-    lockFor("stop");
-    realtime.send("STOP_SPIN", { mapping, operator });
-    playSound("stop");
-  }
-
-  function pressReset() {
-    realtime.send("RESET");
-    playSound("reset");
-  }
-
-  function pressResetPrize(pid: string) {
-    if (!pid) return;
-    realtime.send("RESET_PRIZE", { prizeId: pid });
-    playSound("reset");
-  }
-
-  function pressRemoveWinner(pid: string, idx: number) {
-    if (!pid || idx < 0) return;
-    realtime.send("REMOVE_WINNER", { prizeId: pid, idx });
-    playSound("reset");
-  }
-
-  const selected: any = selectedPrize as any;
-  const prizeName = safeStr(selected?.prize_name || selected?.name || "");
-  const prizeId = safeStr(selected?.prize_id || selected?.id || "");
-  const prizeQty = safeStr(selected?.qty || "1");
-  const prizePriority = safeStr(selected?.priority || "—");
-  const prizeImg = safeStr(selected?.prize_image_url || selected?.image || "");
-
-  const filteredCatalog = useMemo(() => {
-    const q = safeStr(qPrize).toLowerCase();
-    if (!q) return prizes;
-    return (prizes as any[]).filter((p) => {
-      const name = safeStr(p.prize_name || p.name || "").toLowerCase();
-      const id = safeStr(p.prize_id || p.id || "").toLowerCase();
-      const pri = safeStr(p.priority || "").toLowerCase();
-      return name.includes(q) || id.includes(q) || pri.includes(q);
+  function askRemove(w: Winner, idx: number) {
+    setConfirm({
+      title: `เอา ${winnerName(w)} ออก?`,
+      body: `ช่องนี้ของ “${nameOf(selected)}” จะว่างให้สุ่มใหม่ ถ้าไม่มารับรางวัล ชื่อนี้จะไม่ถูกสุ่มอีก ถ้ากดผิด ให้คืนสิทธิ์`,
+      action: "ไม่มารับ ตัดสิทธิ์",
+      run: () => realtime.send("REMOVE_WINNER", { prizeId: selectedId, idx, absent: true }),
+      alt: { action: "คืนสิทธิ์ ให้สุ่มได้อีก", run: () => realtime.send("REMOVE_WINNER", { prizeId: selectedId, idx }) },
     });
-  }, [prizes, qPrize]);
-
-  // ✅ prizeWinners จาก server state
-  const prizeWinners = state?.prizeWinners ?? {};
-
-  // ✅ จำนวนรางวัล (ชนิด) ที่สุ่มไปแล้วอย่างน้อย 1 คน
-  const drawnCount = Object.values(prizeWinners).filter((ws) => ws.length > 0).length;
-
-  // ✅ ผู้ชนะของรางวัลที่กำลังเลือกอยู่
-  const prizeQtyNum = Math.max(1, parseInt(prizeQty) || 1);
-  const currentPrizeWinners = prizeId ? (prizeWinners[prizeId] ?? []) : [];
-  const currentPrizeFull = currentPrizeWinners.length >= prizeQtyNum;
-
-  async function submitAddPrize() {
-    const row = {
-      prize_id: apId || undefined,
-      prize_name: apName,
-      prize_image_url: apImg,
-      qty: apQty,
-      active: apActive,
-      priority: apPriority,
-    };
-    const res = await fetch(`${SERVER_HTTP}/api/write/add-prize`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ row }),
+  }
+  function askResetPrize() {
+    setConfirm({
+      title: "ล้างผลของรางวัลนี้?",
+      body: `ผู้ชนะ ${winners.length} คนของ “${nameOf(selected)}” จะหายไป และต้องสุ่มใหม่`,
+      action: "ล้างผลรางวัลนี้",
+      run: () => realtime.send("RESET_PRIZE", { prizeId: selectedId }),
     });
-    const json = await res.json().catch(() => ({}));
-    if (!json.ok) {
-      alert("เพิ่มรางวัลไม่สำเร็จ\n" + JSON.stringify(json, null, 2));
-      return;
-    }
-    setApId(""); setApName(""); setApImg(""); setApQty("1"); setApActive("TRUE"); setApPriority("");
-    setAddOpen(false);
-    await loadPrizes();
-    playSound("click");
+  }
+  function askResetAll() {
+    setConfirm({
+      title: "ล้างผลทั้งหมด?",
+      body: `ผู้ชนะ ${totalWon} คนจากทุกรางวัล${absent.length ? ` และคนที่ไม่มารับ ${absent.length} คน` : ""} จะหายไป ทั้งในหน้านี้และในชีตผู้ชนะ ทุกคนจะกลับมามีสิทธิ์สุ่ม`,
+      action: "ล้างผลทั้งหมด",
+      typed: "ล้าง",
+      run: () => realtime.send("RESET"),
+    });
   }
 
-  function resetAddForm() {
-    setApId(""); setApName(""); setApImg(""); setApQty("1"); setApActive("TRUE"); setApPriority("");
-    playSound("click");
-  }
-
-  function setMode(mode: "exclude" | "repeat") {
-    realtime.send("SET_MODE", { mode });
-    playSound("click");
-  }
+  const img = resolvePrizeImage(selected);
 
   return (
-    <div style={S.page}>
-      <style>{CSS}</style>
-
-      <div style={S.shell}>
-        {/* ================= RESET DANGER ZONE (top) ================= */}
-        <div style={S.resetBar}>
-          <div style={S.resetBarLeft}>
-            <span style={S.resetBarIcon}>⚠️</span>
-            <div>
-              <div style={S.resetBarTitle}>RESET <span style={{ opacity: 0.55, fontSize: 13 }}>重置</span></div>
-              <div style={S.resetBarSub}>รีเซ็ตสถานะทั้งหมด — ล้างผู้ชนะทุกรางวัล</div>
-            </div>
-          </div>
-          <button
-            type="button"
-            style={{
-              ...S.resetBarBtn,
-              ...(isSpinning || !connected ? S.disabled : null),
-            }}
-            disabled={isSpinning || !connected}
-            onClick={() => {
-              if (window.confirm("รีเซ็ตสถานะทั้งหมด? ผู้ชนะทุกรางวัลจะถูกล้าง")) {
-                pressReset();
-              }
-            }}>
-            RESET (重置)
-          </button>
-        </div>
-
-        {/* ================= Header ================= */}
-        <div style={S.header}>
-          <div style={S.headerLeft}>
-            <div style={S.kicker}>ADMIN CONTROL</div>
-            <div style={S.title}>LED Lucky Draw 3D</div>
-            <div style={S.metaRow}>
-              <StatusDot ok={connected} />
-              <div style={S.metaText}>
-                Realtime:{" "}
-                <b style={{ color: connected ? "rgba(10,120,100,1)" : "rgba(190,40,40,1)" }}>
-                  {connected ? "Connected" : "Disconnected"}
-                </b>
-              </div>
-              <div style={S.metaDot}>•</div>
-              <div style={S.metaText}>
-                Server: <b style={{ color: "rgba(15,23,42,.92)" }}>{prettyServerLabel()}</b>
-              </div>
-              {/* ✅ progress badge — รวมผู้ชนะทั้งหมด */}
-              {prizes.length > 0 && (
-                <>
-                  <div style={S.metaDot}>•</div>
-                  <div style={{
-                    ...S.metaText,
-                    padding: "4px 10px",
-                    borderRadius: 999,
-                    background: drawnCount > 0 ? "rgba(16,185,129,.12)" : "rgba(15,23,42,.05)",
-                    border: `1px solid ${drawnCount > 0 ? "rgba(16,185,129,.30)" : "rgba(15,23,42,.10)"}`,
-                    color: drawnCount > 0 ? "rgba(10,120,100,1)" : "rgba(71,85,105,.95)",
-                  }}>
-                    ✅ สุ่มแล้ว <b>{Object.values(prizeWinners).reduce((acc, ws) => acc + ws.length, 0)}</b> คน / <b>{drawnCount}</b> รางวัล
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-
-          <div style={S.headerRight}>
-            <div style={S.readyCard}>
-              <div style={S.readyTop}>
-                <div style={{ ...S.readyBadge, ...(isSpinning ? S.badgeSpin : S.badgeReady) }}>
-                  {isSpinning ? "SPINNING" : "READY"}
-                </div>
-                <div style={S.modeCompactHint}>{state?.mode === "repeat" ? "ไม่ตัดชื่อ (สุ่มซ้ำได้)" : "ตัดชื่อคนที่ได้แล้ว"}</div>
-              </div>
-
-              <div style={S.modeSwitchRow}>
-                <button type="button" onClick={() => setMode("exclude")} disabled={isSpinning}
-                  style={{ ...S.modeChip, ...(state?.mode !== "repeat" ? S.modeChipOn : null), ...(isSpinning ? S.disabled : null) }}>
-                  ตัดชื่อคนที่ได้แล้ว
-                </button>
-                <button type="button" onClick={() => setMode("repeat")} disabled={isSpinning}
-                  style={{ ...S.modeChip, ...(state?.mode === "repeat" ? S.modeChipOn : null), ...(isSpinning ? S.disabled : null) }}>
-                  ไม่ตัดชื่อ (สุ่มซ้ำได้)
-                </button>
-              </div>
-
-              <div style={S.soundRow}>
-                <button type="button"
-                  onClick={() => { setSoundOn((v) => !v); if (!soundOn) playSound("click"); }}
-                  style={{ ...S.soundToggle, ...(soundOn ? S.soundToggleOn : null) }}
-                  title="เปิด/ปิดเสียง">
-                  {soundOn ? "🔊 Sound On" : "🔇 Muted"}
-                </button>
-                <div style={S.soundRight}>
-                  <div style={S.soundLabel}>Volume</div>
-                  <input type="range" min={0} max={100} step={1}
-                    value={Math.round(clamp01(volume) * 100)}
-                    onChange={(e) => setVolume(clamp01(Number(e.target.value) / 100))}
-                    style={S.soundRange} aria-label="Volume" />
-                  <div style={S.soundPct}>{Math.round(clamp01(volume) * 100)}%</div>
-                </div>
-              </div>
-
-              <div style={S.readyHint}>เลือกของรางวัล → กด Preview/Start/Stop ได้ทันที</div>
-            </div>
-          </div>
-        </div>
-
-        {/* ================= Add Prize ================= */}
-        <div style={S.addWrap}>
-          <button type="button"
-            onClick={() => { setAddOpen((v) => !v); playSound("click"); }}
-            style={{ ...S.addToggle, ...(addOpen ? S.addToggleOn : null) }}
-            aria-expanded={addOpen}>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <div style={S.addIcon}>{addOpen ? "▾" : "▸"}</div>
-              <div style={{ display: "grid", gap: 2, textAlign: "left" }}>
-                <div style={S.addTitle}>Add Prize</div>
-                <div style={S.addSub}>กดเพื่อเปิด/ปิดฟอร์มเพิ่มรางวัล</div>
-              </div>
-            </div>
-            <div style={S.addRight}>
-              <button type="button" style={S.btnGhost}
-                onClick={(e) => { e.stopPropagation(); loadPrizes(); playSound("click"); }}
-                disabled={isSpinning}>↻ Refresh</button>
-              <button type="button" style={S.btnGhost}
-                onClick={(e) => { e.stopPropagation(); resetAddForm(); }}>เคลียร์</button>
-            </div>
-          </button>
-
-          {addOpen && (
-            <div style={S.addPanel}>
-              <div style={S.addGrid}>
-                <div style={S.addForm}>
-                  <div style={S.formGrid}>
-                    <Field label="prize_id (optional)" hint="เช่น R001">
-                      <input style={S.input} value={apId} onChange={(e) => setApId(e.target.value)} placeholder="R004" />
-                    </Field>
-                    <Field label="qty" hint="จำนวน">
-                      <input style={S.input} inputMode="numeric" value={apQty} onChange={(e) => setApQty(e.target.value)} placeholder="1" />
-                    </Field>
-                    <Field label="priority (optional)" hint="ลำดับ 1..N">
-                      <input style={S.input} inputMode="numeric" value={apPriority} onChange={(e) => setApPriority(e.target.value)} placeholder="1,2,3..." />
-                    </Field>
-                    <Field label="active" hint="เปิด/ปิด">
-                      <select style={S.select} value={apActive} onChange={(e) => setApActive(e.target.value)}>
-                        <option value="TRUE">TRUE</option>
-                        <option value="FALSE">FALSE</option>
-                      </select>
-                    </Field>
-                    <Field label="prize_name" hint="ชื่อรางวัล" full>
-                      <input style={S.input} value={apName} onChange={(e) => setApName(e.target.value)} placeholder="เช่น iPad 10th Gen" />
-                    </Field>
-                    <Field label="prize_image_url (optional)" hint="https://... หรือ /images/..." full>
-                      <input style={S.input} value={apImg} onChange={(e) => setApImg(e.target.value)} placeholder="https://...jpg" />
-                    </Field>
-                  </div>
-                  <div style={S.addFooter}>
-                    <button style={{ ...S.btnPrimary, ...(apName.trim() ? null : S.disabledBtn) }}
-                      onClick={submitAddPrize} disabled={!apName.trim() || isSpinning}>
-                      ＋ บันทึกลงชีต Prizes
-                    </button>
-                    <div style={S.note}>ต้องมี <b>WRITE_WEBAPP_URL</b> ใน <b>server/.env</b></div>
-                  </div>
-                </div>
-                <div style={S.addPreview}>
-                  <div style={S.previewTop}>
-                    <div style={S.h3}>Preview</div>
-                    <span style={{ ...S.tag, ...(apActive === "TRUE" ? S.tagOk : S.tagOff) }}>{apActive === "TRUE" ? "ACTIVE" : "INACTIVE"}</span>
-                  </div>
-                  <div style={S.previewCard}>
-                    <div style={S.previewMedia}>
-                      {apImg && isLikelyUrl(apImg) ? (
-                        <img src={apImg} alt="" style={S.previewImg}
-                          onError={(e) => (((e.currentTarget as HTMLImageElement).style.display = "none"), undefined)} />
-                      ) : (
-                        <div style={S.previewFallback}>
-                          <div style={{ fontWeight: 900 }}>ภาพตัวอย่าง</div>
-                        </div>
-                      )}
-                    </div>
-                    <div style={S.previewInfo}>
-                      <div style={S.previewName}>{apName || "ชื่อรางวัล"}</div>
-                      <div style={S.previewRow}><span style={S.previewKey}>ID</span><span style={S.previewVal}>{apId || "—"}</span></div>
-                      <div style={S.previewRow}><span style={S.previewKey}>Qty</span><span style={S.previewVal}>{apQty || "1"}</span></div>
-                      <div style={S.previewRow}><span style={S.previewKey}>Priority</span><span style={S.previewVal}>{apPriority || "—"}</span></div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
+    <div className="adm">
+      <header className="adm-top">
+        <div className="adm-brand">
+          <h1>Lucky Draw</h1>
+          <span className={`adm-conn ${connected ? "is-on" : "is-off"}`} role="status" title={SERVER_HTTP}>
+            {connected ? "เชื่อมต่อแล้ว" : "ขาดการเชื่อมต่อ กำลังลองใหม่"}
+          </span>
+          {state?.unsaved && <span className="adm-people is-none">ยังบันทึกผู้ชนะลงชีตไม่ได้ กำลังลองใหม่</span>}
+          {people !== null && (
+            <span className={`adm-people ${people.left ? "" : "is-none"}`}>
+              {people.total ? `เหลือสิทธิ์สุ่ม ${people.left} จาก ${people.total} คน` : "ยังไม่มีคนลงทะเบียน"}
+            </span>
           )}
         </div>
 
-        {/* ================= Main Layout ================= */}
-        <div className="admGrid" style={S.mainGrid}>
-          <section style={S.card}>
-            <div style={S.cardTop}>
-              <div>
-                <div style={S.h2}>เลือกของรางวัล</div>
-                <div style={S.p}>กดเลขเพื่อเลือก · ระบบจะส่งไป Presenter และเปิด Preview ให้อัตโนมัติ</div>
-              </div>
-              <div style={S.topActions}>
-                <button style={S.btnGhost}
-                  onClick={() => { loadPrizes(); playSound("click"); }} disabled={isSpinning}>↻ Refresh</button>
-                <button style={{ ...S.btn, ...(previewOpen ? S.btnOn : null) }}
-                  onClick={togglePreview} disabled={!selectedPrize}>👁 Preview</button>
-                <button style={S.btnGhost} onClick={closePreview}>✕ ปิด</button>
-              </div>
-            </div>
-
-            {/* ✅ Quick number buttons — แสดง progress X/qty */}
-            <div style={S.numberGrid}>
-              {(prizes as any[]).map((p, idx) => {
-                const id = safeStr(p.prize_id || p.id || idx);
-                const active = safeStr(p.prize_id || p.id) === selectedPrizeId;
-                const pWinners = prizeWinners[id] ?? [];
-                const pQtyNum = Math.max(1, parseInt(safeStr(p.qty) || "1") || 1);
-                const drawn = pWinners.length > 0;
-                const full = pWinners.length >= pQtyNum;
-                const badgeLabel = pQtyNum > 1 ? `${pWinners.length}/${pQtyNum}` : "✓";
-                const winnerNames = pWinners.map((w: any) => w.name || w.participant_id).join(", ");
-                return (
-                  <button key={id} type="button"
-                    onClick={() => selectPrizeByIndex(idx + 1)}
-                    disabled={isSpinning}
-                    title={`${safeStr(p.prize_name || p.name || "")}${drawn ? ` ✅ ${winnerNames}` : ""}`}
-                    style={{
-                      ...S.numBtn,
-                      ...(active ? S.numBtnOn : null),
-                      ...(full ? S.numBtnDrawn : drawn ? { ...S.numBtnDrawn, background: "rgba(251,191,36,.15)", border: "1.5px solid rgba(251,191,36,.50)" } : null),
-                      ...(isSpinning ? S.disabled : null),
-                      position: "relative",
-                    }}>
-                    {idx + 1}
-                    {/* ✅ progress badge */}
-                    {drawn && (
-                      <span style={{
-                        position: "absolute",
-                        top: -6, right: -6,
-                        minWidth: 18, height: 18,
-                        padding: "0 4px",
-                        borderRadius: 999,
-                        background: full ? "rgba(16,185,129,1)" : "rgba(251,191,36,1)",
-                        border: "2px solid #fff",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        fontSize: 8,
-                        color: "#fff",
-                        fontWeight: 900,
-                        lineHeight: 1,
-                        pointerEvents: "none",
-                        boxShadow: "0 1px 4px rgba(0,0,0,.18)",
-                      }}>{badgeLabel}</span>
-                    )}
-                  </button>
-                );
-              })}
-              {!prizes.length && <div style={{ ...S.p, marginTop: 8 }}>⚠️ ไม่พบรางวัลในชีต Prizes</div>}
-            </div>
-
-            {/* Legend */}
-            <div style={{ marginTop: 8, display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 700, color: "rgba(71,85,105,.85)" }}>
-                <span style={{ width: 14, height: 14, borderRadius: 4, background: "rgba(16,185,129,.15)", border: "1px solid rgba(16,185,129,.40)", display: "inline-block" }} />
-                ครบ qty แล้ว
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 700, color: "rgba(71,85,105,.85)" }}>
-                <span style={{ width: 14, height: 14, borderRadius: 4, background: "rgba(251,191,36,.15)", border: "1px solid rgba(251,191,36,.50)", display: "inline-block" }} />
-                สุ่มบางส่วน
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 700, color: "rgba(71,85,105,.85)" }}>
-                <span style={{ width: 14, height: 14, borderRadius: 4, background: "rgba(255,255,255,.70)", border: "1px solid rgba(15,23,42,.10)", display: "inline-block" }} />
-                ยังไม่ได้สุ่ม ({prizes.length - drawnCount})
-              </div>
-            </div>
-
-            {/* Selected prize */}
-            <div style={S.selectedWrap}>
-              <div style={S.selectedInfo}>
-                <div style={S.selectedBadgeRow}>
-                  <div style={S.selectedBadge}>🎁 รางวัลที่ {selectedPrizeIndex ?? "—"}</div>
-                  <div style={S.selectedMeta}>Qty: <b>{safeStr(prizeQty)}</b></div>
-                </div>
-                <div style={S.selectedName}>{prizeName || "— เลือกรางวัล —"}</div>
-                <div style={S.selectedSub}>
-                  ID: <b>{prizeId || "—"}</b>
-                  <span style={S.dotSep}>•</span>
-                  Priority: <b>{prizePriority}</b>
-                  <span style={S.dotSep}>•</span>
-                  <span style={{
-                    padding: "2px 10px", borderRadius: 999, fontSize: 11, fontWeight: 800,
-                    background: currentPrizeFull ? "rgba(16,185,129,.12)" : currentPrizeWinners.length > 0 ? "rgba(251,191,36,.15)" : "rgba(15,23,42,.05)",
-                    color: currentPrizeFull ? "rgba(10,120,100,1)" : currentPrizeWinners.length > 0 ? "rgba(120,80,0,1)" : "rgba(71,85,105,.70)",
-                    border: `1px solid ${currentPrizeFull ? "rgba(16,185,129,.30)" : currentPrizeWinners.length > 0 ? "rgba(251,191,36,.40)" : "rgba(15,23,42,.10)"}`,
-                  }}>
-                    {currentPrizeFull ? "✅ ครบ qty แล้ว" : `🎯 ${currentPrizeWinners.length}/${prizeQtyNum} คน`}
-                  </span>
-                </div>
-
-                {/* ✅ รายชื่อผู้ได้รับรางวัลนี้ */}
-                {currentPrizeWinners.length > 0 && (
-                  <div style={{
-                    marginTop: 8, padding: "8px 12px", borderRadius: 10,
-                    background: "rgba(16,185,129,.06)", border: "1px solid rgba(16,185,129,.18)",
-                    display: "flex", flexDirection: "column", gap: 3,
-                  }}>
-                    <div style={{ fontSize: 11, fontWeight: 800, color: "rgba(10,100,80,.80)", marginBottom: 2 }}>
-                      🏆 ผู้ได้รับรางวัล ({currentPrizeWinners.length}/{prizeQtyNum})
-                    </div>
-                    {currentPrizeWinners.map((w: any, i: number) => (
-                      <div key={i} style={{ fontSize: 12, fontWeight: 700, color: "rgba(15,23,42,.85)", display: "flex", alignItems: "center", gap: 6 }}>
-                        <span style={{ fontSize: 10, color: "rgba(16,185,129,1)", fontWeight: 900 }}>#{i + 1}</span>
-                        <span style={{ flex: 1 }}>{w.name || w.participant_id}</span>
-                        {(w.team || w.department) && (
-                          <span style={{ fontSize: 10, color: "rgba(100,116,139,.75)" }}>
-                            {[w.team, w.department].filter(Boolean).join(" · ")}
-                          </span>
-                        )}
-                        {/* ✅ ลบเฉพาะคนนี้ออก (กรณีไม่มารับรางวัล) */}
-                        <button
-                          title={`ลบ ${w.name || w.participant_id} ออกจากรายชื่อผู้ชนะ`}
-                          onClick={() => {
-                            if (window.confirm(`ลบ "${w.name || w.participant_id}" ออกจากรายชื่อผู้ชนะรางวัล "${prizeName}" ใช่ไหม?\n(สามารถสุ่มใหม่แทนคนนี้ได้)`)) {
-                              pressRemoveWinner(prizeId, i);
-                            }
-                          }}
-                          disabled={isSpinning}
-                          style={{
-                            width: 20, height: 20, borderRadius: "50%", flexShrink: 0,
-                            border: "1px solid rgba(239,68,68,.30)",
-                            background: "rgba(239,68,68,.08)",
-                            color: "rgba(180,30,30,1)",
-                            fontWeight: 900, fontSize: 10, lineHeight: 1,
-                            cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center",
-                            padding: 0,
-                          }}>
-                          ✕
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div style={S.selectedMiniActions}>
-                  <button
-                    style={{ ...S.btn, ...(previewOpen ? S.btnOn : null) }}
-                    onClick={() => {
-                      realtime.send("SET_UI", {
-                        ui: { showPrizePreview: true, selectedPrizeIndex: selectedPrizeIndex ?? undefined, previewHint: "เตรียมพร้อม… กด START เพื่อเริ่มสุ่ม" },
-                      });
-                      playSound("previewOn");
-                    }}
-                    disabled={!selectedPrize}>
-                    📺 โชว์ Preview เต็มจอ
-                  </button>
-                  {/* ✅ ปุ่มรีเซ็ตเฉพาะรางวัลนี้ */}
-                  {currentPrizeWinners.length > 0 && (
-                    <button
-                      style={{
-                        ...S.btn,
-                        background: "rgba(239,68,68,.10)",
-                        border: "1px solid rgba(239,68,68,.30)",
-                        color: "rgba(180,30,30,1)",
-                      }}
-                      onClick={() => {
-                        if (window.confirm(`รีเซ็ตผู้ชนะทั้งหมดของรางวัล "${prizeName}" ใช่ไหม?`)) {
-                          pressResetPrize(prizeId);
-                        }
-                      }}
-                      disabled={isSpinning || !prizeId}>
-                      🔄 รีเซ็ตรางวัลนี้
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div style={S.selectedMedia}>
-                {prizeImg && isLikelyUrl(prizeImg) ? (
-                  <img src={prizeImg} alt="" style={S.prizeImg}
-                    onError={(e) => (((e.currentTarget as HTMLImageElement).style.display = "none"), undefined)} />
-                ) : (
-                  <div style={S.prizeImgFallback}>
-                    <div style={{ fontWeight: 900 }}>No image</div>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Catalog */}
-            <div style={S.catalogBar}>
-              <div style={{ display: "grid", gap: 4 }}>
-                <div style={S.h3}>Prize Catalog</div>
-                <div style={S.pSmall}>รายการทั้งหมด + ค้นหา + กดเลือก</div>
-              </div>
-              <div style={S.catalogControls}>
-                <input style={S.inputWide} value={qPrize} onChange={(e) => setQPrize(e.target.value)} placeholder="ค้นหา (ชื่อ / id / priority)" />
-                <button style={{ ...S.btnGhost, ...(showInactive ? S.btnGhostOn : null) }}
-                  onClick={() => { setShowInactive((v) => !v); playSound("click"); }}>
-                  {showInactive ? "✓ Show Inactive" : "Show Inactive"}
-                </button>
-              </div>
-            </div>
-
-            <div style={S.tableWrap}>
-              <div style={S.tableHead}>
-                <div>#</div>
-                <div>ภาพ</div>
-                <div>ชื่อรางวัล</div>
-                <div>ID</div>
-                <div>Qty</div>
-                <div>Priority</div>
-                <div>Active</div>
-                <div>สถานะ</div>
-                <div />
-              </div>
-
-              <div style={S.tableBodyFlex}>
-                {filteredCatalog.map((p: any, idx) => {
-                  const id = safeStr(p.prize_id || p.id || idx);
-                  const name = safeStr(p.prize_name || p.name || "");
-                  const img = safeStr(p.prize_image_url || p.image || "");
-                  const qty = safeStr(p.qty || "1");
-                  const pri = safeStr(p.priority || "—");
-                  const active = isActiveRow(p);
-                  const isSel = safeStr(p.prize_id || p.id) === selectedPrizeId;
-                  const pWinners = prizeWinners[id] ?? [];
-                  const pQtyNum = Math.max(1, parseInt(qty) || 1);
-                  const drawn = pWinners.length > 0;
-                  const full = pWinners.length >= pQtyNum;
-
-                  return (
-                    <div key={id} style={{
-                      ...S.tr,
-                      ...(isSel ? S.trOn : null),
-                      ...(full ? S.trDrawn : null),
-                    }}>
-                      <div style={S.tdMono}>{idx + 1}</div>
-                      <div>
-                        <div style={S.thumb}>
-                          {img && isLikelyUrl(img) ? (
-                            <img src={img} alt="" style={S.thumbImg}
-                              onError={(e) => (((e.currentTarget as HTMLImageElement).style.display = "none"), undefined)} />
-                          ) : <div style={S.thumbFallback}>—</div>}
-                        </div>
-                      </div>
-                      <div style={{ ...S.tdStrong, ...(full ? { textDecoration: "line-through", opacity: 0.55 } : null) }}>{name || "—"}</div>
-                      <div style={S.tdMono}>{id || "—"}</div>
-                      <div style={S.tdMono}>{qty}</div>
-                      <div style={S.tdMono}>{pri}</div>
-                      <div>
-                        <span style={{ ...S.tag, ...(active ? S.tagOk : S.tagOff) }}>{active ? "TRUE" : "FALSE"}</span>
-                      </div>
-                      {/* ✅ สถานะสุ่ม — แสดง X/qty */}
-                      <div>
-                        {full ? (
-                          <span style={{ ...S.tag, ...S.tagOk, fontSize: 11 }}>✅ ครบ {qty} คน</span>
-                        ) : drawn ? (
-                          <span style={{ ...S.tag, fontSize: 11, background: "rgba(251,191,36,.15)", color: "rgba(120,80,0,1)", border: "1px solid rgba(251,191,36,.40)" }}>
-                            🎯 {pWinners.length}/{pQtyNum} คน
-                          </span>
-                        ) : (
-                          <span style={{ ...S.tag, fontSize: 11 }}>⏳ รอสุ่ม</span>
-                        )}
-                      </div>
-                      <div style={{ display: "flex", justifyContent: "flex-end", gap: 4 }}>
-                        {drawn && (
-                          <button
-                            style={{ ...S.btnMini, background: "rgba(239,68,68,.08)", color: "rgba(180,30,30,1)", border: "1px solid rgba(239,68,68,.20)" }}
-                            onClick={() => {
-                              if (window.confirm(`รีเซ็ตผู้ชนะของรางวัล "${name}" ใช่ไหม?`)) {
-                                pressResetPrize(id);
-                              }
-                            }}
-                            disabled={isSpinning}>
-                            🔄 รีเซ็ต
-                          </button>
-                        )}
-                        <button
-                          style={{ ...S.btnMini, ...(isSel ? S.btnMiniOn : null) }}
-                          onClick={() => { setSelectedPrizeId(safeStr(p.prize_id || p.id)); playSound("click"); }}
-                          disabled={isSpinning}>
-                          {isSel ? "Selected" : "Select"}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-                {!filteredCatalog.length && (
-                  <div style={{ padding: 14, color: "rgba(100,116,139,.90)", fontWeight: 800 }}>ไม่พบรางวัลที่ค้นหา</div>
-                )}
-              </div>
-            </div>
-
-            {/* ✅ ACTION DOCK — PREVIEW / START / STOP */}
-            <div style={S.actionDockWrap}>
-              <div style={S.actionDockTitle}>ACTION 操作</div>
-              <div style={{ ...S.actionDockGrid, gridTemplateColumns: "repeat(3, 1fr)" }}>
-                <DockBtn
-                  label="PREVIEW"
-                  labelCN="预览"
-                  sub="โชว์ของรางวัล"
-                  active={previewOpen && !isSpinning}
-                  disabled={!selectedPrize || isSpinning}
-                  onClick={togglePreview}
-                />
-                <DockBtn
-                  label="START"
-                  labelCN="开始"
-                  sub={currentPrizeFull ? `ครบ ${prizeQtyNum} คนแล้ว` : "เริ่มหมุน"}
-                  active={isSpinning}
-                  disabled={!connected || !!pending || isSpinning || !selectedPrize || currentPrizeFull}
-                  onClick={pressStart}
-                />
-                <DockBtn
-                  label="STOP"
-                  labelCN="停止"
-                  sub="หยุด + เลือกผู้ชนะ"
-                  danger
-                  disabled={!connected || !!pending || !isSpinning || !selectedPrize}
-                  onClick={pressStop}
-                />
-              </div>
-              {!selectedPrize && <div style={S.warnText}>⚠️ กรุณาเลือกรางวัลก่อน</div>}
-            </div>
-          </section>
+        <div className="adm-progress">
+          <span>
+            ได้ผู้ชนะแล้ว <b>{totalWon}</b> จาก {totalSeats} คน
+          </span>
+          <progress max={totalSeats || 1} value={totalWon} aria-label="ความคืบหน้า" />
         </div>
 
-        <div style={{ height: 18 }} />
-      </div>
+        <div className="adm-tools">
+          <div className="adm-sound">
+            <button type="button" className="adm-link" aria-pressed={soundOn} onClick={() => setSoundOn((v) => !v)}>
+              {soundOn ? "เสียงเปิด" : "เสียงปิด"}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={Math.round(volume * 100)}
+              disabled={!soundOn}
+              onChange={(e) => setVolume(clamp01(Number(e.target.value) / 100))}
+              aria-label="ความดังเสียงหน้า Admin"
+            />
+          </div>
+          <a className="adm-btn" href="/presenter" target="_blank" rel="noreferrer">
+            เปิดจอ LED
+          </a>
+          <button
+            type="button"
+            className="adm-btn is-danger"
+            disabled={spinning || !connected || !(totalWon || absent.length)}
+            onClick={askResetAll}
+          >
+            ล้างผลทั้งหมด <small>重置</small>
+          </button>
+        </div>
+      </header>
+
+      <main className="adm-main">
+        {/* ---------- prize on stage ---------- */}
+        <section className={`adm-stage ${spinning ? "is-spinning" : ""}`} aria-label="รางวัลที่กำลังสุ่ม">
+          <div className="adm-show">
+            <div className="adm-mirror">
+              <div className="adm-glass">
+                {img ? <PrizeImg key={img} src={img} /> : <span className="adm-noimg">ไม่มีรูป</span>}
+              </div>
+            </div>
+
+            <div className="adm-info">
+              <p className="adm-no">{selectedIndex >= 0 ? `รางวัลที่ ${selectedIndex + 1}` : "รางวัล"}</p>
+              <h2>{selected ? nameOf(selected) : "เลือกรางวัลจากรายการ"}</h2>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={previewOpen}
+                className="adm-switch"
+                disabled={!selected || spinning || revealing || !connected}
+                onClick={togglePreview}
+              >
+                <i aria-hidden />
+                โชว์รางวัลนี้บนจอ LED <small>预览</small>
+              </button>
+            </div>
+          </div>
+
+          <div className="adm-seats">
+            <div className="adm-seats-head">
+              <h3>
+                ผู้ชนะ {winners.length} จาก {qty} คน
+              </h3>
+              {winners.length > 0 && (
+                <button type="button" className="adm-link is-danger" disabled={spinning} onClick={askResetPrize}>
+                  ล้างผลรางวัลนี้
+                </button>
+              )}
+            </div>
+            <ol aria-live="polite">
+              {Array.from({ length: Math.max(qty, winners.length) }, (_, i) => {
+                const w = winners[i];
+                if (!w) {
+                  const next = i === winners.length;
+                  return (
+                    <li key={i} className={`adm-seat ${next ? "is-next" : ""}`}>
+                      <span className="adm-seat-n">{i + 1}</span>
+                      <span className="adm-seat-empty">{next && spinning ? "กำลังสุ่ม…" : "ว่าง"}</span>
+                    </li>
+                  );
+                }
+                const latest = !spinning && !!state?.lastWinner && i === winners.length - 1;
+                return (
+                  <li key={`${i}-${w.participant_id}`} className={`adm-seat is-won ${latest ? "is-latest" : ""}`}>
+                    <span className="adm-seat-n">{i + 1}</span>
+                    <span className="adm-seat-who">
+                      <b>{winnerName(w)}</b>
+                      <small>{unitOf(w)}</small>
+                    </span>
+                    <button
+                      type="button"
+                      className="adm-link is-danger"
+                      disabled={spinning}
+                      aria-label={`เอา ${winnerName(w)} ออก`}
+                      onClick={() => askRemove(w, i)}
+                    >
+                      เอาออก
+                    </button>
+                  </li>
+                );
+              })}
+            </ol>
+            {absent.length > 0 && (
+              <details className="adm-absent">
+                <summary>ไม่มารับรางวัล {absent.length} คน</summary>
+                <ul>
+                  {absent.map((w, i) => (
+                    <li key={`${i}-${w.participant_id}`}>
+                      <span>{winnerName(w)}</span>
+                      <button
+                        type="button"
+                        className="adm-link"
+                        disabled={spinning || revealing}
+                        aria-label={`คืนสิทธิ์ให้ ${winnerName(w)}`}
+                        onClick={() => realtime.send("REMOVE_WINNER", { prizeId: ABSENT, idx: i })}
+                      >
+                        คืนสิทธิ์
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
+
+          <div className="adm-action">
+            {noWinner && !spinning && (
+              <p className="adm-alert" role="alert">
+                รอบนี้ไม่ได้ผู้ชนะ เพราะไม่เหลือคนที่มีสิทธิ์ หรืออ่านรายชื่อจากระบบลงทะเบียนไม่ได้
+              </p>
+            )}
+            <button
+              ref={mainBtn}
+              type="button"
+              className={`adm-go is-${main.kind}`}
+              aria-disabled={mainOff}
+              onClick={pressMain}
+              onKeyDown={(e) => {
+                if (e.repeat) e.preventDefault(); // holding a key is one press
+              }}
+            >
+              <span className="adm-go-label">
+                {main.label} {main.cn && <small>{main.cn}</small>}
+              </span>
+              <span className="adm-go-sub">{main.sub}</span>
+            </button>
+          </div>
+        </section>
+
+        {/* ---------- prize list ---------- */}
+        <section className="adm-list" aria-label="รายการรางวัล">
+          <div className="adm-list-head">
+            <h2>รางวัลทั้งหมด</h2>
+            <button type="button" className="adm-link" disabled={spinning || loadStatus === "loading"} onClick={loadPrizes}>
+              {loadStatus === "loading" ? "กำลังโหลด…" : "โหลดใหม่"}
+            </button>
+            <button type="button" className="adm-link" disabled={spinning} onClick={() => setAddOpen(true)}>
+              เพิ่มรางวัล
+            </button>
+          </div>
+          <div className="adm-list-tools">
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="ค้นหารางวัล เลข หรือชื่อผู้ชนะ"
+              aria-label="ค้นหารางวัล เลข หรือชื่อผู้ชนะ"
+            />
+            <div className="adm-seg" role="group" aria-label="กรองรายการ">
+              {(
+                [
+                  ["all", `ทั้งหมด ${prizes.length}`],
+                  ["todo", `ยังไม่ครบ ${prizes.length - prizesDone}`],
+                  ["done", `ครบแล้ว ${prizesDone}`],
+                ] as [Filter, string][]
+              ).map(([f, label]) => (
+                <button key={f} type="button" aria-pressed={filter === f} onClick={() => setFilter(f)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="adm-rows">
+            {shown.map(({ p, n }) => {
+              const won = wonBy(p).length;
+              const q = qtyOf(p);
+              const src = resolvePrizeImage(p);
+              return (
+                <button
+                  key={`${n}-${idOf(p)}`}
+                  type="button"
+                  className={`adm-row ${won >= q ? "is-done" : ""}`}
+                  aria-current={idOf(p) === selectedId || undefined}
+                  disabled={spinning || revealing || !connected}
+                  onClick={() => selectPrize(p)}
+                >
+                  <span className="adm-row-n">{n}</span>
+                  <span className="adm-thumb">{src && <PrizeImg key={src} src={src} lazy />}</span>
+                  <span className="adm-row-name">
+                    {nameOf(p)}
+                    {!isActive(p) && <small>ปิดไว้ในชีต</small>}
+                  </span>
+                  <span className="adm-row-count">{won >= q ? `ครบ ${q}` : `${won}/${q}`}</span>
+                </button>
+              );
+            })}
+            {!shown.length && (
+              <p className="adm-empty">
+                {loadStatus === "error"
+                  ? "โหลดรางวัลจาก Google Sheet ไม่ได้ ตรวจว่า server ทำงานอยู่ แล้วกด “โหลดใหม่”"
+                  : loadStatus === "loading"
+                  ? "กำลังโหลดรางวัล…"
+                  : prizes.length
+                  ? "ไม่มีรางวัลที่ตรงกับตัวกรองนี้"
+                  : "แท็บ Prizes ยังว่าง เพิ่มรางวัลในชีต แล้วกด “โหลดใหม่”"}
+              </p>
+            )}
+          </div>
+        </section>
+      </main>
+
+      {confirm && (
+        <Dialog title={confirm.title} onClose={() => setConfirm(null)}>
+          <p>{confirm.body}</p>
+          {confirm.typed && (
+            <label className="adm-typed">
+              พิมพ์ “{confirm.typed}” เพื่อยืนยัน
+              <input value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" />
+            </label>
+          )}
+          <div className="adm-dialog-actions">
+            <button type="button" className="adm-btn" autoFocus onClick={() => setConfirm(null)}>
+              ยกเลิก
+            </button>
+            {confirm.alt && (
+              <button
+                type="button"
+                className="adm-btn"
+                onClick={() => {
+                  confirm.alt?.run();
+                  playSound("click");
+                  setConfirm(null);
+                }}
+              >
+                {confirm.alt.action}
+              </button>
+            )}
+            <button
+              type="button"
+              className="adm-btn is-danger-solid"
+              disabled={!!confirm.typed && typed.trim() !== confirm.typed}
+              onClick={() => {
+                confirm.run();
+                playSound("reset");
+                setConfirm(null);
+              }}
+            >
+              {confirm.action}
+            </button>
+          </div>
+        </Dialog>
+      )}
+
+      {addOpen && (
+        <AddPrizeDialog
+          onClose={() => setAddOpen(false)}
+          onSaved={() => {
+            setAddOpen(false);
+            playSound("click");
+            void loadPrizes();
+          }}
+        />
+      )}
     </div>
   );
 }
 
 /* =========================
-   Small Components
+   Pieces
 ========================= */
-function StatusDot({ ok }: { ok: boolean }) {
-  return <span style={{ ...S.dot, ...(ok ? S.dotOk : S.dotBad) }} />;
+function PrizeImg({ src, lazy }: { src: string; lazy?: boolean }) {
+  const [bad, setBad] = useState(false);
+  if (bad) return <span className="adm-noimg">{lazy ? "" : "โหลดรูปไม่ได้"}</span>;
+  return <img src={src} alt="" loading={lazy ? "lazy" : undefined} onError={() => setBad(true)} />;
 }
 
-function DockBtn({
-  label,
-  labelCN,
-  sub,
-  active,
-  danger,
-  disabled,
-  onClick,
-}: {
-  label: string;
-  labelCN: string;     // ✅ Chinese label
-  sub?: string;
-  active?: boolean;
-  danger?: boolean;
-  disabled?: boolean;
-  onClick?: () => void;
-}) {
+function Dialog({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const d = ref.current;
+    if (d && !d.open) d.showModal();
+    return () => d?.close();
+  }, []);
   return (
-    <button type="button" onClick={onClick} disabled={disabled}
-      style={{
-        ...S.dockBtn,
-        ...(danger ? S.dockBtnDanger : null),
-        ...(active ? (danger ? S.dockBtnDangerOn : S.dockBtnOn) : null),
-        ...(disabled ? S.disabled : null),
-      }}>
-      {/* ✅ label + Chinese in parentheses */}
-      <div style={{ fontSize: 15, fontWeight: 900, letterSpacing: 0.2 }}>
-        {label}
-        <span style={{ fontSize: 12, fontWeight: 700, opacity: 0.65, marginLeft: 5 }}>
-          ({labelCN})
-        </span>
-      </div>
-      <div style={{ marginTop: 6, fontSize: 12, opacity: 0.92, fontWeight: 700 }}>{sub || ""}</div>
-    </button>
+    <dialog
+      ref={ref}
+      className="adm-dialog"
+      aria-label={title}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <h2>{title}</h2>
+      {children}
+    </dialog>
   );
 }
 
-function renderOptions(cols: string[]) {
-  return uniq(cols).map((c) => (
-    <option key={c} value={c}>{c}</option>
-  ));
-}
+function AddPrizeDialog({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
+  const [f, setF] = useState({ prize_id: "", prize_name: "", prize_image_url: "", qty: "1", active: "TRUE", priority: "" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
+  const img = resolvePrizeImage(f);
 
-/* =========================
-   Responsive CSS
-========================= */
-const CSS = `
-  html, body, #root { height: auto !important; min-height: 100% !important; overflow: auto !important; }
-  @media (max-width: 1120px){
-    .admGrid{ grid-template-columns: 1fr !important; }
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await fetch(`${SERVER_HTTP}/api/write/add-prize`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ row: { ...f, prize_id: f.prize_id || undefined } }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (json.ok) return onSaved();
+      setError(
+        /WRITE_WEBAPP_URL/.test(json.reason || "")
+          ? "server ยังไม่ได้ตั้งค่าให้เขียนลงชีต ระหว่างนี้ให้เพิ่มแถวในแท็บ Prizes เอง แล้วกด “โหลดใหม่”"
+          : "Google Sheet ไม่รับข้อมูล ตรวจ Apps Script แล้วลองอีกครั้ง"
+      );
+    } catch {
+      setError("ติดต่อ server ไม่ได้ ตรวจว่า server ทำงานอยู่ แล้วลองอีกครั้ง");
+    } finally {
+      setBusy(false);
+    }
   }
-`;
 
-/* =========================
-   Styles
-========================= */
-const S: Record<string, React.CSSProperties> = {
-  page: {
-    minHeight: "100vh",
-    background:
-      "radial-gradient(900px 520px at 16% 10%, rgba(16,185,129,.18), transparent 60%)," +
-      "radial-gradient(900px 520px at 88% 6%, rgba(56,189,248,.14), transparent 60%)," +
-      "linear-gradient(180deg, rgba(248,250,252,1), rgba(241,245,249,1))",
-    padding: "18px 14px 22px",
-    color: "rgba(15,23,42,.92)",
-  },
-  shell: { maxWidth: 1240, margin: "0 auto" },
-  header: {
-    display: "flex", alignItems: "stretch", justifyContent: "space-between",
-    gap: 12, flexWrap: "wrap", borderRadius: 22,
-    border: "1px solid rgba(15,23,42,.10)",
-    background: "rgba(255,255,255,.72)",
-    boxShadow: "0 26px 90px -70px rgba(15,23,42,.30)",
-    padding: 16, backdropFilter: "blur(14px)",
-  },
-  headerLeft: { minWidth: 300 },
-  headerRight: { minWidth: 360, display: "grid", justifyItems: "end" },
-  kicker: { fontSize: 12, fontWeight: 900, letterSpacing: 1.1, color: "rgba(100,116,139,.90)" },
-  title: { marginTop: 3, fontSize: 24, fontWeight: 950, letterSpacing: -0.3, color: "rgba(15,23,42,.94)" },
-  metaRow: { marginTop: 10, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" },
-  metaText: { fontSize: 13, fontWeight: 750, color: "rgba(51,65,85,.95)" },
-  metaDot: { opacity: 0.45, fontWeight: 900 },
-  dot: { width: 9, height: 9, borderRadius: 999, boxShadow: "0 0 0 4px rgba(15,23,42,.06)" },
-  dotOk: { background: "rgba(16,185,129,1)" },
-  dotBad: { background: "rgba(239,68,68,1)" },
-  readyCard: {
-    width: "min(680px, 100%)", borderRadius: 18,
-    border: "1px solid rgba(15,23,42,.10)",
-    background: "linear-gradient(180deg, rgba(255,255,255,.78), rgba(255,255,255,.56))",
-    padding: 12,
-  },
-  readyTop: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" },
-  readyBadge: { borderRadius: 999, padding: "7px 12px", fontWeight: 950, fontSize: 12, letterSpacing: 0.9 },
-  badgeReady: { color: "rgba(10,120,100,1)", border: "1px solid rgba(16,185,129,.25)", background: "rgba(16,185,129,.10)" },
-  badgeSpin: { color: "rgba(190,40,40,1)", border: "1px solid rgba(239,68,68,.25)", background: "rgba(239,68,68,.10)" },
-  modeCompactHint: { borderRadius: 999, padding: "7px 10px", fontSize: 12, fontWeight: 800, border: "1px solid rgba(15,23,42,.10)", background: "rgba(15,23,42,.04)", color: "rgba(15,23,42,.82)", whiteSpace: "nowrap" },
-  modeSwitchRow: { marginTop: 10, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 },
-  modeChip: { height: 44, borderRadius: 999, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.80)", color: "rgba(15,23,42,.88)", fontWeight: 950, cursor: "pointer" },
-  modeChipOn: { border: "1px solid rgba(16,185,129,.40)", background: "linear-gradient(180deg, rgba(16,185,129,.14), rgba(255,255,255,.82))" },
-  soundRow: { marginTop: 10, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", borderRadius: 16, border: "1px solid rgba(15,23,42,.08)", background: "rgba(255,255,255,.70)", padding: "10px 10px" },
-  soundToggle: { height: 38, padding: "0 12px", borderRadius: 999, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.86)", color: "rgba(15,23,42,.88)", fontWeight: 900, cursor: "pointer" },
-  soundToggleOn: { border: "1px solid rgba(16,185,129,.35)", background: "linear-gradient(180deg, rgba(16,185,129,.12), rgba(255,255,255,.86))" },
-  soundRight: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", justifyContent: "flex-end" },
-  soundLabel: { fontSize: 12, fontWeight: 900, color: "rgba(71,85,105,.95)" },
-  soundRange: { width: 170 },
-  soundPct: { fontSize: 12, fontWeight: 900, color: "rgba(15,23,42,.78)", minWidth: 42, textAlign: "right" },
-  readyHint: { marginTop: 10, fontSize: 12, fontWeight: 700, color: "rgba(71,85,105,.95)" },
-  addWrap: { marginTop: 12, borderRadius: 22, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.70)", boxShadow: "0 26px 90px -70px rgba(15,23,42,.26)", overflow: "hidden", backdropFilter: "blur(14px)" },
-  addToggle: { width: "100%", border: "none", background: "transparent", cursor: "pointer", padding: 14, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 },
-  addToggleOn: { background: "rgba(16,185,129,.06)" },
-  addIcon: { width: 26, height: 26, borderRadius: 10, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.84)", display: "grid", placeItems: "center", fontWeight: 900, color: "rgba(15,23,42,.80)" },
-  addTitle: { fontSize: 15, fontWeight: 950, color: "rgba(15,23,42,.92)" },
-  addSub: { fontSize: 12, fontWeight: 700, color: "rgba(71,85,105,.92)" },
-  addRight: { display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "flex-end" },
-  addPanel: { borderTop: "1px solid rgba(15,23,42,.08)", padding: 14, background: "rgba(255,255,255,.62)" },
-  mainGrid: { marginTop: 12, display: "grid", gridTemplateColumns: "1fr", gap: 14, alignItems: "start" },
-  card: { borderRadius: 22, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.70)", boxShadow: "0 26px 90px -70px rgba(15,23,42,.28)", padding: 14, backdropFilter: "blur(14px)" },
-  cardTop: { display: "flex", alignItems: "start", justifyContent: "space-between", gap: 10, flexWrap: "wrap" },
-  h2: { fontSize: 16, fontWeight: 950, color: "rgba(15,23,42,.92)" },
-  h3: { fontSize: 14, fontWeight: 900, color: "rgba(15,23,42,.88)" },
-  p: { marginTop: 6, fontSize: 13, fontWeight: 700, color: "rgba(71,85,105,.95)", lineHeight: 1.35 },
-  pSmall: { marginTop: 2, fontSize: 12, fontWeight: 700, color: "rgba(71,85,105,.92)" },
-  topActions: { display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" },
-  btn: { height: 40, padding: "0 12px", borderRadius: 12, border: "1px solid rgba(16,185,129,.30)", background: "linear-gradient(180deg, rgba(16,185,129,.16), rgba(16,185,129,.08))", color: "rgba(15,23,42,.92)", fontWeight: 900, cursor: "pointer" },
-  btnOn: { border: "1px solid rgba(16,185,129,.45)", background: "linear-gradient(180deg, rgba(16,185,129,.22), rgba(16,185,129,.10))" },
-  btnGhost: { height: 40, padding: "0 12px", borderRadius: 12, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.76)", color: "rgba(15,23,42,.86)", fontWeight: 850, cursor: "pointer" },
-  btnGhostOn: { border: "1px solid rgba(16,185,129,.30)", background: "rgba(16,185,129,.10)" },
-  // ✅ number button styles
-  numberGrid: { marginTop: 12, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(52px, 1fr))", gap: 10 },
-  numBtn: { height: 52, borderRadius: 999, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.70)", color: "rgba(15,23,42,.90)", fontWeight: 950, fontSize: 16, cursor: "pointer" },
-  numBtnOn: { border: "1px solid rgba(16,185,129,.45)", background: "linear-gradient(180deg, rgba(16,185,129,.14), rgba(255,255,255,.74))" },
-  numBtnDrawn: { border: "1px solid rgba(16,185,129,.35)", background: "rgba(16,185,129,.10)", color: "rgba(10,120,100,.70)", opacity: 0.75 },
-  selectedWrap: { marginTop: 14, display: "grid", gridTemplateColumns: "1.15fr 0.85fr", gap: 12, alignItems: "stretch" },
-  selectedInfo: { borderRadius: 18, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.72)", padding: 14, display: "grid", gap: 10 },
-  selectedBadgeRow: { display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", justifyContent: "space-between" },
-  selectedBadge: { borderRadius: 999, padding: "8px 12px", border: "1px solid rgba(15,23,42,.10)", background: "rgba(15,23,42,.03)", fontWeight: 900 },
-  selectedMeta: { fontSize: 13, fontWeight: 750, color: "rgba(71,85,105,.95)" },
-  selectedName: { fontSize: 18, fontWeight: 950, color: "rgba(15,23,42,.94)" },
-  selectedSub: { fontSize: 13, fontWeight: 750, color: "rgba(71,85,105,.95)" },
-  dotSep: { margin: "0 8px", opacity: 0.45 },
-  selectedMiniActions: { display: "flex", gap: 10, flexWrap: "wrap", marginTop: 2 },
-  selectedMedia: { borderRadius: 18, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.72)", overflow: "hidden", minHeight: 160, display: "grid", placeItems: "center" },
-  prizeImg: { width: "100%", height: "100%", objectFit: "cover", display: "block" },
-  prizeImgFallback: { width: "100%", height: "100%", display: "grid", placeItems: "center", textAlign: "center", padding: 12 },
-  catalogBar: { marginTop: 14, paddingTop: 12, borderTop: "1px solid rgba(15,23,42,.08)", display: "flex", gap: 10, alignItems: "start", justifyContent: "space-between", flexWrap: "wrap" },
-  catalogControls: { display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center" },
-  input: { width: "100%", height: 44, borderRadius: 14, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.82)", padding: "0 12px", color: "rgba(15,23,42,.90)", fontWeight: 800, outline: "none", boxSizing: "border-box" },
-  inputWide: { width: "min(360px, 100%)", height: 44, borderRadius: 14, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.82)", padding: "0 12px", color: "rgba(15,23,42,.90)", fontWeight: 800, outline: "none", boxSizing: "border-box" },
-  select: { width: "100%", height: 44, borderRadius: 14, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.82)", padding: "0 12px", color: "rgba(15,23,42,.90)", fontWeight: 800, outline: "none", boxSizing: "border-box" },
-  label: { display: "block", fontSize: 12, fontWeight: 850, color: "rgba(71,85,105,.95)" },
-  hint: { fontSize: 11, fontWeight: 750, color: "rgba(100,116,139,.95)", whiteSpace: "nowrap" },
-  field: { display: "grid", gap: 8, minWidth: 0 },
-  fieldFull: { gridColumn: "1 / -1" },
-  fieldTop: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, minWidth: 0 },
-  // ✅ เพิ่ม column สถานะ
-  tableWrap: { marginTop: 10, borderRadius: 16, border: "1px solid rgba(15,23,42,.10)", overflow: "hidden", background: "rgba(255,255,255,.76)" },
-  tableHead: { display: "grid", gridTemplateColumns: "52px 64px 1fr 140px 70px 90px 80px 90px 96px", gap: 8, padding: "10px 12px", background: "rgba(15,23,42,.03)", color: "rgba(71,85,105,.95)", fontWeight: 900, fontSize: 12 },
-  tableBodyFlex: { maxHeight: "clamp(320px, 52vh, 720px)", overflow: "auto" },
-  tr: { display: "grid", gridTemplateColumns: "52px 64px 1fr 140px 70px 90px 80px 90px 96px", gap: 8, padding: "10px 12px", borderTop: "1px solid rgba(15,23,42,.08)", alignItems: "center" },
-  trOn: { background: "linear-gradient(90deg, rgba(16,185,129,.10), rgba(255,255,255,.70))" },
-  trDrawn: { background: "rgba(16,185,129,.04)", opacity: 0.80 },
-  tdMono: { fontFamily: "ui-monospace, monospace", fontSize: 12, fontWeight: 800, color: "rgba(15,23,42,.86)" },
-  tdStrong: { fontSize: 13, fontWeight: 900, color: "rgba(15,23,42,.90)" },
-  thumb: { width: 48, height: 48, borderRadius: 12, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.82)", overflow: "hidden", display: "grid", placeItems: "center" },
-  thumbImg: { width: "100%", height: "100%", objectFit: "cover", display: "block" },
-  thumbFallback: { fontWeight: 900, color: "rgba(100,116,139,.95)" },
-  tag: { display: "inline-flex", alignItems: "center", justifyContent: "center", height: 28, padding: "0 10px", borderRadius: 999, border: "1px solid rgba(15,23,42,.10)", fontWeight: 900, fontSize: 12 },
-  tagOk: { background: "rgba(16,185,129,.12)", color: "rgba(10,120,100,1)", border: "1px solid rgba(16,185,129,.22)" },
-  tagOff: { background: "rgba(239,68,68,.10)", color: "rgba(190,40,40,1)", border: "1px solid rgba(239,68,68,.20)" },
-  btnMini: { height: 32, padding: "0 10px", borderRadius: 999, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.82)", color: "rgba(15,23,42,.86)", fontWeight: 900, cursor: "pointer" },
-  btnMiniOn: { border: "1px solid rgba(16,185,129,.30)", background: "rgba(16,185,129,.10)" },
-  // ✅ ACTION DOCK
-  actionDockWrap: { marginTop: 14, paddingTop: 12, borderTop: "1px solid rgba(15,23,42,.08)" },
-  actionDockTitle: { fontSize: 12, fontWeight: 900, letterSpacing: 1.1, color: "rgba(71,85,105,.95)" },
-  actionDockGrid: { marginTop: 10, display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10 },
-  dockBtn: { height: 72, borderRadius: 999, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.82)", color: "rgba(15,23,42,.88)", textAlign: "left", padding: "10px 14px", cursor: "pointer", boxShadow: "0 20px 70px -58px rgba(15,23,42,.40)" },
-  dockBtnOn: { border: "1px solid rgba(16,185,129,.35)", background: "rgba(16,185,129,.12)" },
-  dockBtnDanger: { border: "1px solid rgba(239,68,68,.22)" },
-  dockBtnDangerOn: { border: "1px solid rgba(239,68,68,.35)", background: "rgba(239,68,68,.10)" },
-  warnText: { marginTop: 10, fontSize: 12, fontWeight: 800, color: "rgba(190,40,40,1)" },
-  addGrid: { marginTop: 2, display: "grid", gridTemplateColumns: "1.25fr 0.75fr", gap: 12, alignItems: "start" },
-  addForm: { borderRadius: 18, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.78)", padding: 12 },
-  formGrid: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 },
-  addFooter: { marginTop: 12, display: "grid", gap: 10 },
-  btnPrimary: { height: 46, width: "100%", borderRadius: 16, border: "1px solid rgba(16,185,129,.30)", background: "linear-gradient(180deg, rgba(16,185,129,.18), rgba(16,185,129,.09))", color: "rgba(15,23,42,.92)", fontWeight: 950, cursor: "pointer" },
-  disabledBtn: { opacity: 0.55, cursor: "not-allowed" },
-  note: { fontSize: 12, fontWeight: 750, color: "rgba(71,85,105,.95)", padding: "10px 12px", borderRadius: 14, border: "1px solid rgba(15,23,42,.10)", background: "rgba(15,23,42,.03)" },
-  addPreview: { borderRadius: 18, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.78)", padding: 12 },
-  previewTop: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" },
-  previewCard: { marginTop: 10, borderRadius: 18, border: "1px solid rgba(15,23,42,.10)", background: "rgba(255,255,255,.85)", overflow: "hidden" },
-  previewMedia: { width: "100%", aspectRatio: "16 / 10", background: "rgba(15,23,42,.03)", overflow: "hidden", display: "grid", placeItems: "center" },
-  previewImg: { width: "100%", height: "100%", objectFit: "cover", display: "block" },
-  previewFallback: { height: "100%", display: "grid", placeItems: "center", textAlign: "center", padding: 12 },
-  previewInfo: { padding: 12, display: "grid", gap: 8 },
-  previewName: { fontSize: 15, fontWeight: 950, color: "rgba(15,23,42,.92)" },
-  previewRow: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "8px 10px", borderRadius: 14, border: "1px solid rgba(15,23,42,.08)", background: "rgba(15,23,42,.02)" },
-  previewKey: { fontSize: 12, fontWeight: 800, color: "rgba(71,85,105,.95)" },
-  previewVal: { fontSize: 12, fontWeight: 900, color: "rgba(15,23,42,.88)" },
-  previewTip: { marginTop: 10, color: "rgba(71,85,105,.92)", fontSize: 12, fontWeight: 700 },
-  disabled: { opacity: 0.55, cursor: "not-allowed", boxShadow: "none" },
-  // ✅ RESET danger bar — top of page, isolated
-  resetBar: {
-    marginBottom: 10,
-    borderRadius: 18,
-    border: "1.5px solid rgba(239,68,68,.30)",
-    background: "rgba(255,245,245,.90)",
-    boxShadow: "0 4px 24px -12px rgba(239,68,68,.18)",
-    padding: "10px 16px",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 14,
-    flexWrap: "wrap" as const,
-    backdropFilter: "blur(10px)",
-  },
-  resetBarLeft: { display: "flex", alignItems: "center", gap: 12 },
-  resetBarIcon: { fontSize: 22, lineHeight: 1 },
-  resetBarTitle: { fontSize: 15, fontWeight: 950, color: "rgba(180,30,30,1)", letterSpacing: 0.2 },
-  resetBarSub: { fontSize: 12, fontWeight: 750, color: "rgba(180,60,60,.80)", marginTop: 2 },
-  resetBarBtn: {
-    height: 46,
-    padding: "0 22px",
-    borderRadius: 999,
-    border: "1.5px solid rgba(239,68,68,.45)",
-    background: "linear-gradient(180deg, rgba(239,68,68,.18), rgba(239,68,68,.09))",
-    color: "rgba(180,30,30,1)",
-    fontWeight: 950,
-    fontSize: 14,
-    letterSpacing: 0.3,
-    cursor: "pointer",
-    boxShadow: "0 2px 12px -6px rgba(239,68,68,.30)",
-    whiteSpace: "nowrap" as const,
-  },
-};
+  return (
+    <Dialog title="เพิ่มรางวัล" onClose={onClose}>
+      <form onSubmit={submit} className="adm-form">
+        <label className="is-wide">
+          ชื่อรางวัล
+          <input autoFocus required value={f.prize_name} onChange={set("prize_name")} placeholder="เช่น iPad 10th Gen" />
+        </label>
+        <label className="is-wide">
+          ลิงก์รูป (ไม่ใส่ก็ได้)
+          <input value={f.prize_image_url} onChange={set("prize_image_url")} placeholder="https://… หรือ /images/…" />
+        </label>
+        {img && (
+          <div className="adm-form-img is-wide">
+            <PrizeImg key={img} src={img} />
+          </div>
+        )}
+        <label>
+          จำนวนผู้ชนะ
+          <input type="number" min={1} required value={f.qty} onChange={set("qty")} />
+        </label>
+        <label>
+          รหัสรางวัล (ไม่ใส่ก็ได้)
+          <input value={f.prize_id} onChange={set("prize_id")} placeholder="เช่น R004" />
+        </label>
+        <label>
+          ลำดับ (ไม่ใส่ก็ได้)
+          <input type="number" min={1} value={f.priority} onChange={set("priority")} />
+        </label>
+        <label className="adm-check">
+          <input
+            type="checkbox"
+            checked={f.active === "TRUE"}
+            onChange={(e) => setF({ ...f, active: e.target.checked ? "TRUE" : "FALSE" })}
+          />
+          เปิดใช้รางวัลนี้
+        </label>
+        {error && (
+          <p className="adm-alert is-wide" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="adm-dialog-actions is-wide">
+          <button type="button" className="adm-btn" onClick={onClose}>
+            ยกเลิก
+          </button>
+          <button type="submit" className="adm-btn is-gold" disabled={busy || !f.prize_name.trim()}>
+            {busy ? "กำลังบันทึก…" : "บันทึกลงชีต"}
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}

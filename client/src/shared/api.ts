@@ -7,6 +7,9 @@ export async function getJSON<T>(path: string): Promise<T> {
   return res.json();
 }
 
+/** From STOP until the winner's name appears on the LED wall: the globe slows down, then rests for a beat. */
+export const REVEAL_MS = 5000;
+
 export type SheetPayload = {
   ok: boolean;
   columns: string[];
@@ -50,6 +53,8 @@ export type RealtimeState = {
   lastWinner: Winner | null;
   /** ผู้ชนะแยกตามรางวัล (prizeId → Winner[]) รองรับ qty > 1 */
   prizeWinners?: Record<string, Winner[]>;
+  /** winners are not in the private sheet yet (it is slow or down); the server keeps trying */
+  unsaved?: boolean;
   ui?: RealtimeUI;
 };
 
@@ -71,3 +76,9 @@ export function resolvePrizeImage(p: Prize | null | undefined): string {
   if (raw.startsWith("/")) return raw;
   return `/${raw}`;
 }
+
+export const winnerName = (w: Winner) => safeStr(w.name) || safeStr(w.participant_id);
+
+/** Team · department. Some sheets keep an email in the department column: never show that on a screen. */
+export const unitOf = (w: Winner) =>
+  [w.team, w.department].map(safeStr).filter((v) => v && !v.includes("@")).join(" · ");

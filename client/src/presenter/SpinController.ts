@@ -1,65 +1,84 @@
 import { useRef } from "react";
+import { REVEAL_MS } from "../shared/api";
 
 /**
  * The globe's spin, kept entirely in refs: the 3D scene reads it every frame inside useFrame, so spinning never
- * re-renders React (it used to set state 60 times a second, re-rendering the whole presenter page).
+ * re-renders React.
  *
- * start() / stop() only change the speed the globe eases toward; the easing itself happens in step(), called
- * from the render loop with the frame's time step, so it is smooth at any frame rate.
+ * stop(name) slows the globe so that it comes to rest with the winner's name facing the audience.
  */
 export type SpinCtl = {
-  /** Current angle, in radians. */
-  angle: { current: number };
   start: () => void;
-  stop: () => void;
-  /** Advance by dt seconds; returns the angle. */
+  stop: (winner?: string) => void;
+  /** Advance by dt seconds; returns the angle, in radians. */
   step: (dt: number) => number;
+  /** How brightly the winner's name is lit, 0 to 1. */
+  glow: { current: number };
+  /** Set by the globe: puts a name on its middle row and returns the angle at which it faces the audience. */
+  place: { current: ((name: string) => number | null) | null };
 };
 
 // speeds in radians per second
 const IDLE_SPEED = 0.7; // a gentle turn while waiting
 const SPIN_SPEED = 13; // the draw
-const COAST_SPEED = 0.25; // what it slows to after STOP, before settling back to idle
+const SLOWING = (REVEAL_MS - 900) / 1000; // seconds from STOP to rest; the name then holds for a beat
+const TURN = Math.PI * 2;
 
 export function useSpinController(): SpinCtl {
   const ref = useRef<SpinCtl | null>(null);
   if (!ref.current) {
-    const angle = { current: 0 };
+    let angle = 0;
     let vel = IDLE_SPEED;
     let target = IDLE_SPEED;
-    // after STOP: brake hard toward a crawl, then drift back up to the idle turn
-    let coastUntil = 0;
     let spinning = false;
+    // the slow-down in progress: from this angle, over this distance, easing with this power
+    let slow: { t: number; from: number; distance: number; power: number; lit: boolean } | null = null;
 
-    ref.current = {
-      angle,
+    const ctl: SpinCtl = {
+      glow: { current: 0 },
+      place: { current: null },
       start() {
         spinning = true;
-        coastUntil = 0;
+        slow = null;
+        ctl.glow.current = 0;
         target = SPIN_SPEED;
       },
-      stop() {
+      stop(winner) {
         if (!spinning) return;
         spinning = false;
-        target = COAST_SPEED;
-        coastUntil = performance.now() + 2200;
+        // most of the speed goes early, and the last turn takes its time: long enough to read the names
+        let distance = (vel * SLOWING) / 3.6;
+        const goal = winner ? ctl.place.current?.(winner) ?? null : null;
+        if (goal !== null) {
+          // the resting point nearest to where it would have stopped anyway, but always some way ahead
+          const ahead = (((goal - angle) % TURN) + TURN) % TURN;
+          distance = ahead + TURN * Math.max(1, Math.round((distance - ahead) / TURN));
+        }
+        // chosen so that the slow-down begins at exactly the current speed
+        const power = Math.min(6, Math.max(2, (vel * SLOWING) / distance));
+        slow = { t: 0, from: angle, distance, power, lit: goal !== null };
       },
       step(dt) {
-        if (!spinning && coastUntil && performance.now() > coastUntil) {
-          coastUntil = 0;
-          target = IDLE_SPEED;
+        if (slow) {
+          slow.t += dt;
+          const left = Math.max(0, 1 - slow.t / SLOWING);
+          angle = slow.from + slow.distance * (1 - left ** slow.power);
+          if (slow.lit) ctl.glow.current = Math.min(1, Math.max(0, (0.3 - left) / 0.25));
+          if (slow.t > REVEAL_MS / 1000 + 1) {
+            // behind the winner's screen by now: back to the gentle turn
+            slow = null;
+            vel = 0;
+            target = IDLE_SPEED;
+          }
+          return angle;
         }
-        // spin up quickly, slow down gently
-        const rate = target > vel ? 3.2 : 1.4;
-        vel += (target - vel) * (1 - Math.exp(-dt * rate));
-        angle.current += vel * dt;
-        return angle.current;
+        ctl.glow.current = Math.max(0, ctl.glow.current - dt);
+        vel += (target - vel) * (1 - Math.exp(-dt * 3.2));
+        angle += vel * dt;
+        return angle;
       },
     };
+    ref.current = ctl;
   }
   return ref.current;
-}
-
-export function SpinController() {
-  return null;
 }

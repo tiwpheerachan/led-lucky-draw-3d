@@ -26,3 +26,5 @@ Thumbs.db
 # editor
 .vscode/
 .idea/
+# saved winners (personal data)
+server/data/
