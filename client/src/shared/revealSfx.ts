@@ -36,7 +36,7 @@ function ensure(): AudioContext | null {
 }
 
 /** A context that is allowed to play right now, or null while the page is still locked. */
-function live(): AudioContext | null {
+export function liveAudio(): AudioContext | null {
   const c = ensure();
   if (!c) return null;
   if (c.state !== "running") {
@@ -68,7 +68,7 @@ export function onRevealAudioState(cb: (state: AudioContextState) => void) {
   };
 }
 
-/* ---------- building blocks ---------- */
+/* ---------- building blocks (the draw's sounds use them too: presenter/sfx.ts) ---------- */
 
 function impulse(c: AudioContext, seconds: number, decay: number) {
   const len = Math.floor(c.sampleRate * seconds);
@@ -80,7 +80,7 @@ function impulse(c: AudioContext, seconds: number, decay: number) {
   return b;
 }
 
-function noise(c: AudioContext) {
+export function noise(c: AudioContext) {
   if (noiseBuf) return noiseBuf;
   const len = c.sampleRate * 2;
   noiseBuf = c.createBuffer(1, len, c.sampleRate);
@@ -90,7 +90,7 @@ function noise(c: AudioContext) {
 }
 
 /** Sends a node to the speakers, and a share of it to the reverb. */
-function out(c: AudioContext, node: AudioNode, send = 0.25) {
+export function out(c: AudioContext, node: AudioNode, send = 0.25) {
   node.connect(master);
   if (send > 0) {
     const g = c.createGain();
@@ -100,7 +100,7 @@ function out(c: AudioContext, node: AudioNode, send = 0.25) {
 }
 
 /** Filtered noise that sweeps from one pitch to another: air moving, paper sliding. */
-function whoosh(c: AudioContext, at: number, dur: number, f0: number, f1: number, vol: number, send = 0.3, q = 1.1) {
+export function whoosh(c: AudioContext, at: number, dur: number, f0: number, f1: number, vol: number, send = 0.3, q = 1.1) {
   const src = c.createBufferSource();
   src.buffer = noise(c);
   src.loop = true;
@@ -120,7 +120,7 @@ function whoosh(c: AudioContext, at: number, dur: number, f0: number, f1: number
 }
 
 /** A struck bell: a few inharmonic partials, the high ones dying first. */
-function bell(c: AudioContext, at: number, freq: number, vol: number, len = 2.4, send = 0.55) {
+export function bell(c: AudioContext, at: number, freq: number, vol: number, len = 2.4, send = 0.55) {
   const partials: [number, number, number][] = [
     [1, 1, len],
     [2.76, 0.32, len * 0.5],
@@ -143,7 +143,7 @@ function bell(c: AudioContext, at: number, freq: number, vol: number, len = 2.4,
 }
 
 /** A low, soft thud you feel more than hear. */
-function thump(c: AudioContext, at: number, from: number, to: number, vol: number, dur: number) {
+export function thump(c: AudioContext, at: number, from: number, to: number, vol: number, dur: number) {
   const o = c.createOscillator();
   o.type = "sine";
   o.frequency.setValueAtTime(from, at);
@@ -162,7 +162,7 @@ function thump(c: AudioContext, at: number, from: number, to: number, vol: numbe
 
 /** The pack arrives: a warm, slow swell of a chord with a little air on top. */
 export function sfxPackArrive() {
-  const c = live();
+  const c = liveAudio();
   if (!c) return;
   const t = c.currentTime + 0.02;
   const lp = c.createBiquadFilter();
@@ -192,7 +192,7 @@ export function sfxPackArrive() {
 
 /** The foil tearing along the top: a crackling rip that rises in pitch as it goes. */
 export function sfxTear(ms: number) {
-  const c = live();
+  const c = liveAudio();
   if (!c) return;
   const t = c.currentTime + 0.01;
   const dur = Math.max(0.2, ms / 1000);
@@ -225,7 +225,7 @@ export function sfxTear(ms: number) {
 
 /** The strip flies off and the light pours out. */
 export function sfxOpen() {
-  const c = live();
+  const c = liveAudio();
   if (!c) return;
   const t = c.currentTime + 0.01;
   whoosh(c, t, 0.55, 500, 4200, 0.35, 0.35);
@@ -236,14 +236,14 @@ export function sfxOpen() {
 
 /** The card slides up out of the pack. */
 export function sfxRise() {
-  const c = live();
+  const c = liveAudio();
   if (!c) return;
   whoosh(c, c.currentTime + 0.01, 0.75, 300, 1800, 0.16, 0.35, 1.4);
 }
 
 /** The card turns over: a soft swish, then the snap of card stock settling. */
 export function sfxFlip(ms: number) {
-  const c = live();
+  const c = liveAudio();
   if (!c) return;
   const t = c.currentTime + 0.01;
   const dur = Math.max(0.3, ms / 1000);
@@ -266,7 +266,7 @@ export function sfxFlip(ms: number) {
 
 /** The prize is shown: a deep bloom under a rising bell chord, and a sprinkle of sparkle. */
 export function sfxReveal() {
-  const c = live();
+  const c = liveAudio();
   if (!c) return;
   const t = c.currentTime + 0.01;
   thump(c, t, 90, 36, 0.7, 1.4);

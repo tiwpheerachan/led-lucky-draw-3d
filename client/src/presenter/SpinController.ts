@@ -21,7 +21,9 @@ export type SpinCtl = {
 // speeds in radians per second
 const IDLE_SPEED = 0.7; // a gentle turn while waiting
 const SPIN_SPEED = 13; // the draw
-const SLOWING = (REVEAL_MS - 900) / 1000; // seconds from STOP to rest; the name then holds for a beat
+/** From STOP to the globe at rest; the name then holds for a beat. */
+export const REST_MS = REVEAL_MS - 900;
+const SLOWING = REST_MS / 1000;
 const TURN = Math.PI * 2;
 
 export function useSpinController(): SpinCtl {

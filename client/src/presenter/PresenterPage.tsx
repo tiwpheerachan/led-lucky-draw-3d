@@ -5,11 +5,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import "./presenter.css";
 import { realtime } from "../shared/ws";
 import { getJSON, resolvePrizeImage, REVEAL_MS, safeStr, winnerName, type RealtimeState, type SheetPayload } from "../shared/api";
-import { useSpinController } from "./SpinController";
+import { REST_MS, useSpinController } from "./SpinController";
 import { NameGlobe } from "./NameGlobe";
 import { GoldDust, PrizePreviewFullscreen } from "./PrizeReveal";
 import { WinnerReveal } from "./WinnerReveal";
-import { playLoop, playOneShot, stopLoop, unlockAudioOnce } from "./sfx";
+import { playSlowdown, playSpin, playWin, stopSuspense } from "./sfx";
 
 const BG_IMAGE = "/images/presenter-bg.jpg";
 
@@ -20,12 +20,6 @@ export default function PresenterPage() {
   // between STOP and the winner: the globe is slowing down
   const [slowing, setSlowing] = useState(false);
   const spin = useSpinController();
-
-  useEffect(() => {
-    const unlock = () => void unlockAudioOnce();
-    window.addEventListener("pointerdown", unlock, { once: true });
-    return () => window.removeEventListener("pointerdown", unlock);
-  }, []);
 
   useEffect(() => {
     realtime.connect();
@@ -91,13 +85,13 @@ export default function PresenterPage() {
   useEffect(() => {
     if (spinning && !wasSpinning.current) {
       spin.start();
-      void playOneShot("start", 0.85);
-      void playLoop(0.35);
+      playSpin();
     }
     if (!spinning && wasSpinning.current) {
       const won = state?.lastWinner;
       spin.stop(won ? winnerName(won) : undefined);
-      stopLoop(REVEAL_MS - 600);
+      if (won) playSlowdown(REST_MS, REVEAL_MS);
+      else stopSuspense();
     }
     wasSpinning.current = spinning;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the winner arrives together with spinning = false
@@ -105,8 +99,15 @@ export default function PresenterPage() {
 
   const winnerKey = winner ? `${prizeId}/${winners.length}/${safeStr(winner.participant_id || winner.name)}` : "";
   useEffect(() => {
-    if (winnerKey) void playOneShot("win", 0.95);
+    if (winnerKey) playWin();
   }, [winnerKey]);
+
+  // the draw was called off while the globe slowed (winner removed, results reset), or the page is closing
+  const tense = spinning || holding;
+  useEffect(() => {
+    if (!tense) stopSuspense();
+  }, [tense]);
+  useEffect(() => stopSuspense, []);
 
   return (
     <div className={`pr-root ${spinning || holding ? "is-spinning" : ""}`}>
