@@ -9,6 +9,7 @@ import "./admin.css";
 import { realtime } from "../shared/ws";
 import {
   getJSON,
+  isDeadPicture,
   resolvePrizeImage,
   REVEAL_MS,
   safeStr,
@@ -689,7 +690,15 @@ export default function AdminPage() {
 function PrizeImg({ src, lazy }: { src: string; lazy?: boolean }) {
   const [bad, setBad] = useState(false);
   if (bad) return <span className="adm-noimg">{lazy ? "" : "โหลดรูปไม่ได้"}</span>;
-  return <img src={src} alt="" loading={lazy ? "lazy" : undefined} onError={() => setBad(true)} />;
+  return (
+    <img
+      src={src}
+      alt=""
+      loading={lazy ? "lazy" : undefined}
+      onLoad={(e) => isDeadPicture(e.currentTarget) && setBad(true)}
+      onError={() => setBad(true)}
+    />
+  );
 }
 
 function Dialog({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {

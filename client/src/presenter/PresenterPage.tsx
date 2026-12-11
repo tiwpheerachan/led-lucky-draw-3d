@@ -77,8 +77,18 @@ export default function PresenterPage() {
   const spinning = !!state?.spinning;
   // removed or reset while the globe slows: nothing left to wait for
   const holding = slowing && !spinning && !!state?.lastWinner;
-  const winner = spinning || holding ? null : state?.lastWinner ?? null;
   const previewOpen = !!state?.ui?.showPrizePreview && !spinning;
+  // The last winner stays up until the next card opens. After that the globe is next, not the old winner again,
+  // and never a winner of another prize.
+  const last = state?.lastWinner ?? null;
+  const lastId = last ? safeStr(last.participant_id || last.name) : "";
+  const [seen, setSeen] = useState("");
+  useEffect(() => {
+    if (previewOpen) setSeen(lastId);
+    else if (spinning) setSeen("");
+  }, [previewOpen, spinning, lastId]);
+  const ofThisPrize = !!last && winners.some((w) => safeStr(w.participant_id || w.name) === lastId);
+  const winner = spinning || holding || previewOpen || seen === lastId || !ofThisPrize ? null : last;
   const index = typeof state?.ui?.selectedPrizeIndex === "number" ? state.ui.selectedPrizeIndex : undefined;
   const full = winners.length >= qty;
 
@@ -163,6 +173,7 @@ export default function PresenterPage() {
 
       <PrizePreviewFullscreen
         open={previewOpen}
+        onDone={() => realtime.send("SET_UI", { ui: { showPrizePreview: false } })}
         prizeId={prizeId}
         prizeQty={qty}
         prizeName={prizeName}

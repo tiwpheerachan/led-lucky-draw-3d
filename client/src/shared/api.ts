@@ -77,6 +77,10 @@ export function resolvePrizeImage(p: Prize | null | undefined): string {
   return `/${raw}`;
 }
 
+/** imgbb answers a deleted picture with a blue 180×180 "image not found" picture, which browsers show as if it were real. */
+export const isDeadPicture = (img: HTMLImageElement) =>
+  /\bibb\.co\//.test(img.src) && img.naturalWidth === 180 && img.naturalHeight === 180;
+
 export const winnerName = (w: Winner) => safeStr(w.name) || safeStr(w.participant_id);
 
 /** Team · department. Some sheets keep an email in the department column: never show that on a screen. */

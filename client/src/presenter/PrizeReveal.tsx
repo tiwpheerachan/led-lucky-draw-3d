@@ -15,6 +15,7 @@ import {
   sfxRise,
   sfxTear,
 } from "../shared/revealSfx";
+import { isDeadPicture } from "../shared/api";
 // Bundled, so the screen doesn't depend on the venue's internet: Trirong (an elegant Thai serif) for names,
 // Kanit (clean, modern) for the small print.
 import "@fontsource/trirong/600.css";
@@ -43,6 +44,10 @@ const goldText: CSSProperties = {
   color: "transparent",
 };
 
+/** How long the opened card stays up before the screen goes back to the globe. */
+const HOLD_MS = 5000;
+const FADE_MS = 700;
+
 /* =========================
    The full-screen preview
 ========================= */
@@ -53,8 +58,11 @@ export function PrizePreviewFullscreen({
   prizeName,
   prizeImg,
   prizeIndex,
+  onDone,
 }: {
   open: boolean;
+  /** The card has been up for HOLD_MS: time for the globe. */
+  onDone: () => void;
   prizeId?: string;
   prizeQty?: number;
   prizeName: string;
@@ -67,7 +75,28 @@ export function PrizePreviewFullscreen({
     return onRevealAudioState((s) => setSoundLocked(s !== "running"));
   }, []);
 
-  if (!open) return null;
+  // each opening plays from the start; closing fades out to the globe behind
+  const [show, setShow] = useState({ up: open, run: 0 });
+  useEffect(() => {
+    if (open) {
+      setShow((s) => ({ up: true, run: s.run + 1 }));
+      return;
+    }
+    const t = setTimeout(() => setShow((s) => ({ ...s, up: false })), FADE_MS);
+    return () => clearTimeout(t);
+  }, [open]);
+
+  const cardKey = `${show.run}/${prizeId || prizeName}-${prizeIndex ?? ""}`;
+  const [landed, setLanded] = useState(""); // the card that has turned over
+  const done = useRef(onDone);
+  done.current = onDone;
+  useEffect(() => {
+    if (!open || landed !== cardKey) return; // another prize was picked: its own card starts the wait again
+    const t = setTimeout(() => done.current(), HOLD_MS);
+    return () => clearTimeout(t);
+  }, [open, landed, cardKey]);
+
+  if (!open && !show.up) return null;
 
   return (
     <div
@@ -77,7 +106,9 @@ export function PrizePreviewFullscreen({
           "radial-gradient(70% 60% at 50% 42%, rgba(110,14,16,.72) 0%, rgba(48,4,8,.93) 58%, rgba(22,2,4,.97) 100%)",
         backdropFilter: "blur(14px)",
         WebkitBackdropFilter: "blur(14px)",
-        animation: "prFade .9s cubic-bezier(.22,1,.36,1) both",
+        animation: "prFade .9s cubic-bezier(.22,1,.36,1) backwards",
+        opacity: open ? 1 : 0,
+        transition: `opacity ${FADE_MS}ms ease`,
       }}
     >
       <style>{`
@@ -98,7 +129,8 @@ export function PrizePreviewFullscreen({
       <GoldDust />
 
       <PrizePackReveal
-        key={`${prizeId || prizeName}-${prizeIndex ?? ""}`}
+        key={cardKey}
+        onLanded={() => setLanded(cardKey)}
         prizeName={prizeName}
         prizeImg={prizeImg}
         prizeIndex={prizeIndex}
@@ -212,7 +244,9 @@ function PrizePackReveal({
   prizeImg,
   prizeIndex,
   prizeQty,
+  onLanded,
 }: {
+  onLanded: () => void;
   prizeName: string;
   prizeImg: string;
   prizeIndex?: number;
@@ -328,7 +362,10 @@ function PrizePackReveal({
         renderFace={(c) => <PrizeFace card={c} />}
         renderBack={() => <CardBack />}
         onCue={onCue}
-        onRevealed={() => setRevealed(true)}
+        onRevealed={() => {
+          setRevealed(true);
+          onLanded();
+        }}
       />
 
     </div>
@@ -407,6 +444,7 @@ function PrizeFace({ card }: { card: PackCard }) {
               src={card.src}
               alt={card.alt}
               draggable={false}
+              onLoad={(e) => isDeadPicture(e.currentTarget) && setNoImg(true)}
               onError={() => setNoImg(true)}
               style={{
                 // inside the window, standing on its floor shadow

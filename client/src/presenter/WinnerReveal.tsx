@@ -1,7 +1,7 @@
 // client/src/presenter/WinnerReveal.tsx
 // The winner's moment: the name in gold across the whole screen, under falling gold leaf and quiet fireworks.
 import { useEffect, useRef, useState } from "react";
-import { unitOf, winnerName, type Winner } from "../shared/api";
+import { isDeadPicture, unitOf, winnerName, type Winner } from "../shared/api";
 
 /** Letters that take up width: Thai vowels and tone marks above or below a letter don't. */
 const visibleLength = (s: string) => s.replace(/[ัิ-ฺ็-๎]/g, "").length;
@@ -41,7 +41,7 @@ export function WinnerReveal({
             src={prizeImg}
             alt=""
             hidden={!imgOk}
-            onLoad={() => setImgOk(true)}
+            onLoad={(e) => setImgOk(!isDeadPicture(e.currentTarget))}
             onError={() => setImgOk(false)}
           />
         )}
