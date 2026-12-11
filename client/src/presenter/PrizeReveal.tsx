@@ -74,7 +74,7 @@ export function PrizePreviewFullscreen({
       style={{
         position: "absolute", inset: 0, zIndex: 9999, overflow: "hidden",
         background:
-          "radial-gradient(70% 60% at 50% 42%, rgba(46,38,72,.72) 0%, rgba(14,12,22,.93) 58%, rgba(4,4,8,.97) 100%)",
+          "radial-gradient(70% 60% at 50% 42%, rgba(110,14,16,.72) 0%, rgba(48,4,8,.93) 58%, rgba(22,2,4,.97) 100%)",
         backdropFilter: "blur(14px)",
         WebkitBackdropFilter: "blur(14px)",
         animation: "prFade .9s cubic-bezier(.22,1,.36,1) both",

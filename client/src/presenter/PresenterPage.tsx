@@ -1,5 +1,5 @@
 // client/src/presenter/PresenterPage.tsx
-// What the audience sees on the LED wall: the enchanted mirror with everyone's names in it, the prize card,
+// What the audience sees on the LED wall: the red hall with everyone's names in a globe inside a gilt frame, the prize card,
 // and the winner. Driven entirely by the server's state; the operator works from /admin.
 import { useEffect, useMemo, useRef, useState } from "react";
 import "./presenter.css";
@@ -11,7 +11,8 @@ import { GoldDust, PrizePreviewFullscreen } from "./PrizeReveal";
 import { WinnerReveal } from "./WinnerReveal";
 import { playSlowdown, playSpin, playWin, stopSuspense } from "./sfx";
 
-const BG_IMAGE = "/images/presenter-bg.jpg";
+const BG_IMAGE = "/images/presenter-bg-gala.jpg";
+const FRAME_IMAGE = "/images/globe-frame.webp";
 
 export default function PresenterPage() {
   const [connected, setConnected] = useState(true); // assume yes, so the notice doesn't flash while loading
@@ -114,12 +115,14 @@ export default function PresenterPage() {
       <div className="pr-scene">
         <img className="pr-dim" src={BG_IMAGE} alt="" />
         <div className="pr-shade" />
-        <img className="pr-lit" src={BG_IMAGE} alt="" />
+      </div>
+      <div className="pr-stage">
         <div className="pr-aura" />
         <div className="pr-glass" />
         <div className="pr-globe">
           <NameGlobe spin={spin} names={names} />
         </div>
+        <img className="pr-frame" src={FRAME_IMAGE} alt="" />
         <div className="pr-frame-light" />
       </div>
       <GoldDust />

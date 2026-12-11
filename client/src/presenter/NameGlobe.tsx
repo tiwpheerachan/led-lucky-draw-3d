@@ -1,5 +1,5 @@
 // client/src/presenter/NameGlobe.tsx
-// The crystal globe inside the mirror: everyone's names engraved in gold, seen through the glass on both sides.
+// The crystal globe inside the gilt frame: everyone's names engraved in gold, seen through the glass on both sides.
 // At speed the lettering melts into streaks of light. Uses no files from the internet.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Canvas, useFrame } from "@react-three/fiber";
@@ -7,9 +7,12 @@ import * as THREE from "three";
 import type { SpinCtl } from "./SpinController";
 
 const RADIUS = 0.83;
+// the frame is an upright oval, so the globe is stretched this much taller to fill it; the lettering is
+// squeezed by the same amount, so on the globe it comes out in its own proportions
+const TALL = 1.15;
 const W = 4096;
 const H = 2048;
-const BANDS = 15;
+const BANDS = 17;
 // the patch of the globe that carries the lit-up name, in the same pixels as the rest
 const LIT_W = 1500;
 const LIT_H = 260;
@@ -106,7 +109,7 @@ function drawNames(names: string[]) {
     ctx.save();
     ctx.textBaseline = "middle";
     ctx.translate(bandStart(b) - W, y);
-    ctx.scale(stretch, 1);
+    ctx.scale(stretch, 1 / TALL);
     const ink = goldInk(ctx, SIZE);
     for (let turn = 0; turn < 2; turn++) {
       let x = turn * room;
@@ -157,6 +160,7 @@ function drawNames(names: string[]) {
     lx.clearRect(0, 0, LIT_W, LIT_H);
     lx.save();
     lx.translate(LIT_W / 2, LIT_H / 2);
+    lx.scale(1, 1 / TALL);
     const size = Math.min(104, (104 * 980) / (measure(name) * (104 / SIZE)));
     lx.font = `700 ${size}px ${FONT}`;
     const half = lx.measureText(name).width / 2;
@@ -164,9 +168,9 @@ function drawNames(names: string[]) {
     lx.save();
     lx.scale((half + 190) / 125, 1);
     const shade = lx.createRadialGradient(0, 0, 0, 0, 0, 125);
-    shade.addColorStop(0, "rgba(24,12,56,.97)");
-    shade.addColorStop(0.7, "rgba(24,12,56,.9)");
-    shade.addColorStop(1, "rgba(24,12,56,0)");
+    shade.addColorStop(0, "rgba(58,6,8,.97)");
+    shade.addColorStop(0.7, "rgba(58,6,8,.9)");
+    shade.addColorStop(1, "rgba(58,6,8,0)");
     lx.fillStyle = shade;
     lx.fillRect(-125, -125, 250, 250);
     lx.restore();
@@ -326,8 +330,10 @@ function Globe({ spin, names }: { spin: SpinCtl; names: string[] }) {
 export function NameGlobe({ spin, names }: { spin: SpinCtl; names: string[] }) {
   return (
     <GlobeBoundary>
-      <Canvas camera={{ position: [0, 0, 3.75], fov: 52 }} dpr={[1, 1.6]} gl={{ alpha: true, antialias: true }}>
-        <Globe spin={spin} names={names} />
+      <Canvas camera={{ position: [0, 0, 3.75], fov: 39.2 }} dpr={[1, 1.6]} gl={{ alpha: true, antialias: true }}>
+        <group scale={[1, TALL, 1]}>
+          <Globe spin={spin} names={names} />
+        </group>
       </Canvas>
     </GlobeBoundary>
   );
