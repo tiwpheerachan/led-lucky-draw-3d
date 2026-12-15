@@ -96,9 +96,24 @@ export function PrizePreviewFullscreen({
     return () => clearTimeout(t);
   }, [open, landed, cardKey]);
 
-  if (!open && !show.up) return null;
+  // for the operator: browsers keep sound off until the page is clicked once, so say so whatever is on screen
+  const hint = soundLocked && (
+    <div
+      style={{
+        position: "absolute", left: "2vh", top: "2vh", zIndex: 10000,
+        padding: ".35em 1em", borderRadius: 999,
+        background: "rgba(0,0,0,.7)", border: "1px solid rgba(255,255,255,.3)",
+        color: "#fff", fontFamily: SANS, fontSize: "clamp(14px, 2.2vh, 40px)",
+      }}
+    >
+      🔇 ยังไม่มีเสียง คลิกหน้าจอนี้ 1 ครั้งเพื่อเปิดเสียง
+    </div>
+  );
+  if (!open && !show.up) return hint || null;
 
   return (
+    <>
+    {hint}
     <div
       style={{
         position: "absolute", inset: 0, zIndex: 9999, overflow: "hidden",
@@ -136,21 +151,8 @@ export function PrizePreviewFullscreen({
         prizeIndex={prizeIndex}
         prizeQty={prizeQty}
       />
-
-      {/* for the operator: browsers keep sound off until the page is clicked once */}
-      {soundLocked && (
-        <div
-          style={{
-            position: "absolute", left: 18, bottom: 16, zIndex: 50,
-            padding: "6px 12px", borderRadius: 999,
-            background: "rgba(0,0,0,.45)", border: "1px solid rgba(255,255,255,.15)",
-            color: "rgba(255,255,255,.7)", fontFamily: SANS, fontSize: 13,
-          }}
-        >
-          🔇 คลิกหน้าจอ 1 ครั้งเพื่อเปิดเสียง
-        </div>
-      )}
     </div>
+    </>
   );
 }
 
