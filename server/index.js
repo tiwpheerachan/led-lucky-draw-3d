@@ -36,6 +36,10 @@ const STORE_KEY = (process.env.STORE_KEY || "").trim();
 const WINNERS_SINCE = Date.parse(process.env.WINNERS_SINCE || "2026-12-01");
 const WRITE_WEBAPP_URL = (process.env.WRITE_WEBAPP_URL || "").trim();
 const RNG_SALT = (process.env.RNG_SALT || "").trim();
+// Employee codes that may never win (e.g. staff who have left), comma separated. Kept in .env: it names people.
+const EXCLUDE_IDS = new Set(
+  (process.env.EXCLUDE_IDS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
+);
 
 if (!SHEET_ID && !STORE_URL) {
   console.error("Missing SHEET_ID (or STORE_URL) in .env");
@@ -483,6 +487,7 @@ async function eligiblePeople(mapping) {
     const idv   = normalizeKey(r[idKey]);
     const namev = normalizeKey(r[nameKey]);
     if (!idv && !namev) return false;
+    if (idv && EXCLUDE_IDS.has(idv)) return false; // barred by EXCLUDE_IDS in .env
 
     // ✅ ตัดออกทันที ถ้า id หรือ name ตรงกับคนที่เคยได้รางวัลแล้ว (ทุกรางวัล)
     if (idv   && excludedIds.has(idv))     return false;
@@ -555,6 +560,7 @@ const server = app.listen(PORT, () => {
   console.log(`[server] ALLOWED_ORIGINS=${ALLOWED_ORIGINS.join(",") || "(none)"}`);
   console.log(`[server] winners and prizes: ${STORE_URL ? "private sheet" : `SHEET_ID=${SHEET_ID}`}`);
   console.log(`[server] participants from ${PARTICIPANTS_URL ? "registration site" : `sheet tab ${SHEET_PARTICIPANTS}`}`);
+  console.log(`[server] EXCLUDE_IDS: ${EXCLUDE_IDS.size} people barred from winning`);
   console.log(`[server] WRITE_WEBAPP_URL=${WRITE_WEBAPP_URL ? "set" : "(not set)"} (optional)`);
   // load the sheets now, so the first draw doesn't wait for them
   warm("participants", "winners");
