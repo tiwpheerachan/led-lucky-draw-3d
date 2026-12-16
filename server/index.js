@@ -36,9 +36,13 @@ const STORE_KEY = (process.env.STORE_KEY || "").trim();
 const WINNERS_SINCE = Date.parse(process.env.WINNERS_SINCE || "2026-12-01");
 const WRITE_WEBAPP_URL = (process.env.WRITE_WEBAPP_URL || "").trim();
 const RNG_SALT = (process.env.RNG_SALT || "").trim();
-// Employee codes that may never win (e.g. staff who have left), comma separated. Kept in .env: it names people.
+// Employee codes that may never win. More can be added in .env as EXCLUDE_IDS, comma separated.
+const BARRED_IDS = [
+  // left the company, Dec 2026
+  "68000050", "69000103", "69000086", "69000285", "67000131", "69000001",
+];
 const EXCLUDE_IDS = new Set(
-  (process.env.EXCLUDE_IDS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
+  [...BARRED_IDS, ...(process.env.EXCLUDE_IDS || "").split(",")].map((s) => s.trim().toLowerCase()).filter(Boolean)
 );
 
 if (!SHEET_ID && !STORE_URL) {
