@@ -322,6 +322,16 @@ const state = {
     showPrizePreview: false,
     selectedPrizeIndex: undefined,
     previewHint: "",
+    // sound on the LED wall, controlled from /admin
+    soundOn: true,
+    volume: 1,
+    // a break between draws: only the globe turning slowly on the wall; ends with START or a prize card.
+    // The server starts in it, so opening or reloading the wall (or a restart mid-event) never gives a prize away
+    intermission: true,
+    // the prize whose card the audience has seen: a draw only starts for that prize
+    shownPrizeId: "",
+    // the winners of this prize, all on one screen for the group photo ("" = not showing)
+    summaryPrizeId: "",
   },
 };
 
@@ -633,6 +643,17 @@ wss.on("connection", (ws) => {
         ...state.ui,
         ...ui,
       };
+      // the prize card and the break never share the screen: whichever was asked for last wins.
+      // The card opening counts as the prize being shown. A break doesn't undo that: back from it, the same prize
+      // carries on without its card again.
+      if (ui.showPrizePreview === true) {
+        state.ui.intermission = false;
+        state.ui.summaryPrizeId = "";
+        state.ui.shownPrizeId = String(state.prize?.prize_id ?? state.prize?.id ?? "").trim();
+      } else if (ui.intermission === true) {
+        state.ui.showPrizePreview = false;
+        state.ui.summaryPrizeId = "";
+      }
       broadcast(wss, { type: "STATE", payload: state });
       return;
     }
@@ -649,10 +670,15 @@ wss.on("connection", (ws) => {
         sendState(ws);
         return;
       }
+      // not during a break, and not before the audience has seen this prize's card
+      if (state.ui.intermission || state.ui.shownPrizeId !== prizeId) {
+        sendState(ws);
+        return;
+      }
       spinPhase = "spinning";
 
       // ปิด preview กันบังจอ Presenter
-      state.ui = { ...state.ui, showPrizePreview: false };
+      state.ui = { ...state.ui, showPrizePreview: false, intermission: false, summaryPrizeId: "" };
       state.spinning = true;
       state.lastWinner = null;
       broadcast(wss, { type: "STARTED", payload: { ...state } });
@@ -750,7 +776,8 @@ wss.on("connection", (ws) => {
       state.lastWinner = null;
       state.prizeWinners = {}; // ล้างผู้ชนะทั้งหมด
       if (spinPhase === "spinning") spinPhase = "idle";
-      state.ui = { ...state.ui, showPrizePreview: false, previewHint: "" };
+      // back to the start of the show: the slow globe, and the big button says "start the draw" again
+      state.ui = { ...state.ui, showPrizePreview: false, previewHint: "", intermission: true, shownPrizeId: "", summaryPrizeId: "" };
       broadcast(wss, { type: "STATE", payload: state });
       return;
     }

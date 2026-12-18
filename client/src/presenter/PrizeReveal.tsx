@@ -45,7 +45,6 @@ const goldText: CSSProperties = {
 };
 
 /** How long the opened card stays up before the screen goes back to the globe. */
-const HOLD_MS = 5000;
 const FADE_MS = 700;
 
 /* =========================
@@ -58,11 +57,9 @@ export function PrizePreviewFullscreen({
   prizeName,
   prizeImg,
   prizeIndex,
-  onDone,
 }: {
+  /** The card stays up until the operator presses START (the server closes it) or hides it from /admin. */
   open: boolean;
-  /** The card has been up for HOLD_MS: time for the globe. */
-  onDone: () => void;
   prizeId?: string;
   prizeQty?: number;
   prizeName: string;
@@ -87,14 +84,6 @@ export function PrizePreviewFullscreen({
   }, [open]);
 
   const cardKey = `${show.run}/${prizeId || prizeName}-${prizeIndex ?? ""}`;
-  const [landed, setLanded] = useState(""); // the card that has turned over
-  const done = useRef(onDone);
-  done.current = onDone;
-  useEffect(() => {
-    if (!open || landed !== cardKey) return; // another prize was picked: its own card starts the wait again
-    const t = setTimeout(() => done.current(), HOLD_MS);
-    return () => clearTimeout(t);
-  }, [open, landed, cardKey]);
 
   // for the operator: browsers keep sound off until the page is clicked once, so say so whatever is on screen
   const hint = soundLocked && (
@@ -145,7 +134,6 @@ export function PrizePreviewFullscreen({
 
       <PrizePackReveal
         key={cardKey}
-        onLanded={() => setLanded(cardKey)}
         prizeName={prizeName}
         prizeImg={prizeImg}
         prizeIndex={prizeIndex}
@@ -248,7 +236,7 @@ function PrizePackReveal({
   prizeQty,
   onLanded,
 }: {
-  onLanded: () => void;
+  onLanded?: () => void;
   prizeName: string;
   prizeImg: string;
   prizeIndex?: number;
@@ -366,7 +354,7 @@ function PrizePackReveal({
         onCue={onCue}
         onRevealed={() => {
           setRevealed(true);
-          onLanded();
+          onLanded?.();
         }}
       />
 

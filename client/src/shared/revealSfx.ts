@@ -10,6 +10,8 @@ let ctx: AudioContext | null = null;
 let master: GainNode;
 let reverbIn: GainNode;
 let noiseBuf: AudioBuffer | null = null;
+const FULL = 0.9; // master gain at 100%
+let level = 1; // 0..1, set from /admin (setRevealVolume)
 const listeners = new Set<(state: AudioContextState) => void>();
 
 function ensure(): AudioContext | null {
@@ -22,7 +24,7 @@ function ensure(): AudioContext | null {
   comp.knee.value = 12;
   comp.ratio.value = 3;
   master = ctx.createGain();
-  master.gain.value = 0.9;
+  master.gain.value = FULL * level;
   master.connect(comp).connect(ctx.destination);
 
   const verb = ctx.createConvolver();
@@ -58,6 +60,14 @@ export function armRevealAudio() {
   window.addEventListener("keydown", unlock, { once: true });
   // Some kiosk setups (Chrome --autoplay-policy=no-user-gesture-required) allow it straight away.
   unlock();
+}
+
+/** Volume of everything this page plays, 0 = silent. Fades over ~0.1 s, so a sound cut mid-way doesn't click. */
+export function setRevealVolume(v: number) {
+  level = Math.min(1, Math.max(0, Number.isFinite(v) ? v : 1));
+  if (!ctx) return; // ensure() picks the level up
+  master.gain.cancelScheduledValues(ctx.currentTime);
+  master.gain.setTargetAtTime(FULL * level, ctx.currentTime, 0.03);
 }
 
 export function onRevealAudioState(cb: (state: AudioContextState) => void) {

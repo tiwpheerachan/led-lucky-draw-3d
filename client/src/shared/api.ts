@@ -43,6 +43,16 @@ export type RealtimeUI = {
   showPrizePreview?: boolean;
   selectedPrizeIndex?: number;
   previewHint?: string;
+  /** sound on the LED wall, set from /admin; missing = on */
+  soundOn?: boolean;
+  /** its volume, 0..1; missing = 1 */
+  volume?: number;
+  /** a break between draws: only the globe turning slowly, no prize, no winner */
+  intermission?: boolean;
+  /** the prize whose card has been shown: START only works for it */
+  shownPrizeId?: string;
+  /** the prize whose winners are all on the wall for the group photo; "" = not showing */
+  summaryPrizeId?: string;
 };
 
 export type RealtimeState = {

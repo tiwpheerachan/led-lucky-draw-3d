@@ -37,15 +37,6 @@ function clamp01(n: number) {
   return Number.isNaN(n) ? 0 : Math.max(0, Math.min(1, n));
 }
 
-const SOUND = {
-  click: "/sounds/ui-click.mp3",
-  previewOn: "/sounds/ui-preview-on.mp3",
-  previewOff: "/sounds/ui-preview-off.mp3",
-  start: "/sounds/ui-start.mp3",
-  stop: "/sounds/ui-stop.mp3",
-  reset: "/sounds/ui-reset.mp3",
-};
-
 /** The big button does START, STOP and "next prize" in the same spot, so after each change it ignores
  *  presses for a moment: a double click must not start a draw and stop it straight away. */
 const GUARD_MS = 1200;
@@ -98,23 +89,25 @@ export default function AdminPage() {
   const mainBtn = useRef<HTMLButtonElement>(null);
   const lastPrizeId = useRef("");
 
-  /* ---- sound ---- */
-  const [soundOn, setSoundOn] = useState(() => localStorage.getItem("ld_sound_on") !== "false");
-  const [volume, setVolume] = useState(() => clamp01(Number(localStorage.getItem("ld_sound_volume") ?? "0.7")));
-  useEffect(() => localStorage.setItem("ld_sound_on", String(soundOn)), [soundOn]);
-  useEffect(() => localStorage.setItem("ld_sound_volume", String(volume)), [volume]);
-  function playSound(name: keyof typeof SOUND) {
-    if (!soundOn) return;
-    try {
-      const a = new Audio(SOUND[name]);
-      a.volume = volume;
-      void a.play().catch(() => {});
-    } catch {}
-  }
+  /* ---- sound on the LED wall: kept on the server, so every admin sees the same and the wall follows ---- */
+  const wallSoundOn = state?.ui?.soundOn !== false;
+  const wallVolume = typeof state?.ui?.volume === "number" ? state.ui.volume : 1;
+  // the slider moves locally and is sent a moment after it stops, not on every step
+  const [wallDrag, setWallDrag] = useState<number | null>(null);
+  useEffect(() => {
+    if (wallDrag === null) return;
+    const t = setTimeout(() => realtime.send("SET_UI", { ui: { volume: wallDrag } }), 120);
+    return () => clearTimeout(t);
+  }, [wallDrag]);
+  useEffect(() => {
+    if (wallDrag !== null && Math.abs(wallDrag - wallVolume) < 0.005) setWallDrag(null);
+  }, [wallVolume, wallDrag]);
 
   /* ---- lock: from a press until the server answers, then a short guard ---- */
   const [locked, setLocked] = useState(false);
   const lockTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // a START or STOP sent and not answered yet
+  const awaiting = useRef(false);
   function lockFor(ms: number) {
     setLocked(true);
     if (lockTimer.current) clearTimeout(lockTimer.current);
@@ -128,8 +121,17 @@ export default function AdminPage() {
     const off = realtime.on((msg) => {
       if (msg.type === "CONNECTED") setConnected(true);
       if (msg.type === "DISCONNECTED") setConnected(false);
-      if (msg.type === "STATE") setState(msg.payload);
+      if (msg.type === "STATE") {
+        setState(msg.payload);
+        // the server turned the START or STOP down (another admin was first, a break, a prize not shown):
+        // a plain state comes back instead, so free the button after the short guard rather than 6 s
+        if (awaiting.current) {
+          awaiting.current = false;
+          lockFor(GUARD_MS);
+        }
+      }
       if (msg.type === "STARTED") {
+        awaiting.current = false;
         setState(msg.payload);
         setNoWinner(false);
         clearTimeout(revealTimer);
@@ -137,6 +139,7 @@ export default function AdminPage() {
         lockFor(GUARD_MS);
       }
       if (msg.type === "STOPPING") {
+        awaiting.current = false;
         setState(msg.payload);
         const won = !!msg.payload?.winner;
         setNoWinner(!won);
@@ -210,7 +213,12 @@ export default function AdminPage() {
   const prizeWinners = state?.prizeWinners ?? {};
   const spinning = !!state?.spinning;
   const previewOpen = !!state?.ui?.showPrizePreview && !spinning;
+  const intermission = !!state?.ui?.intermission && !spinning;
   const selectedId = idOf(state?.prize);
+  // the audience has seen this prize's card (after a break it has to be shown again)
+  const prizeShown = !!selectedId && state?.ui?.shownPrizeId === selectedId;
+  // the winners of this prize are all on the LED wall, for the group photo
+  const summaryOn = !!selectedId && state?.ui?.summaryPrizeId === selectedId && !spinning;
   const selectedIndex = prizes.findIndex((p) => idOf(p) === selectedId);
   const selected = selectedIndex >= 0 ? prizes[selectedIndex] : state?.prize ?? null;
 
@@ -229,7 +237,6 @@ export default function AdminPage() {
         previewHint: "เตรียมพร้อม… กด START เพื่อเริ่มสุ่ม",
       },
     });
-    playSound("click");
     // the spacebar now works the big button
     mainBtn.current?.focus({ preventScroll: true });
   }
@@ -237,9 +244,12 @@ export default function AdminPage() {
   useEffect(() => {
     if (!connected || !state || spinning || !prizes.length) return;
     if (!state.prize) {
-      // fresh server (first run, or it restarted mid-event): put back the prize we were on
+      // fresh server (first run, or it restarted mid-event): put back the prize we were on, quietly. The wall stays
+      // on the slow globe until the operator presses the big button, so nothing is given away before the MC is ready
       const back = prizes.find((p) => idOf(p) === lastPrizeId.current) ?? prizes[0];
-      selectPrize(back);
+      lastPrizeId.current = idOf(back);
+      realtime.send("SET_PRIZE", { prize: back });
+      realtime.send("SET_UI", { ui: { selectedPrizeIndex: prizes.indexOf(back) + 1 } });
       return;
     }
     lastPrizeId.current = selectedId;
@@ -260,6 +270,8 @@ export default function AdminPage() {
   const totalSeats = open.reduce((n, p) => n + qtyOf(p), 0);
   const absent = prizeWinners[ABSENT] ?? [];
   const totalWon = Object.values(prizeWinners).reduce((n, ws) => n + ws.length, 0) - absent.length;
+  // nothing drawn yet: the show hasn't started
+  const notStarted = totalWon === 0 && absent.length === 0;
   const prizesDone = prizes.filter(isFull).length;
 
   const shown = useMemo(() => {
@@ -285,6 +297,11 @@ export default function AdminPage() {
   }, [selectedId, prizes.length]);
 
   /* ---- actions ---- */
+  /** a break between draws: only the slow globe on the LED wall. Back from it, a prize already shown carries on without its card */
+  function setBreak(on: boolean) {
+    realtime.send("SET_UI", { ui: on ? { intermission: true, showPrizePreview: false } : { intermission: false } });
+  }
+
   function togglePreview() {
     realtime.send("SET_UI", {
       ui: {
@@ -293,7 +310,6 @@ export default function AdminPage() {
         previewHint: "กด START เพื่อเริ่มสุ่ม",
       },
     });
-    playSound(previewOpen ? "previewOff" : "previewOn");
   }
 
   const main = !connected
@@ -306,7 +322,6 @@ export default function AdminPage() {
         sub: "ลูกแก้วจะค่อยๆ หยุด แล้วชื่อขึ้นจอ",
         run: () => {
           realtime.send("STOP_SPIN", { mapping, operator });
-          playSound("stop");
         },
       }
     : revealing
@@ -321,6 +336,26 @@ export default function AdminPage() {
         sub: people?.total ? "ทุกคนที่ลงทะเบียนได้รางวัลหรือถูกตัดสิทธิ์แล้ว" : "มีคนลงทะเบียนแล้วปุ่มจะกดได้เอง",
         run: null,
       }
+    : !full && intermission
+    ? {
+        // waiting for the show to start, or a break. A prize the audience has already seen carries on without its
+        // card again; otherwise the card comes up first, and the draw after it
+        kind: "next",
+        label: notStarted ? "เริ่มจับรางวัล" : "กลับมาจับรางวัล",
+        cn: notStarted ? "开始抽奖" : "继续",
+        sub: prizeShown
+          ? `จอ LED กลับมาโชว์ชื่อรางวัล แล้วเริ่มสุ่มต่อ: ${selectedIndex >= 0 ? `${selectedIndex + 1}. ` : ""}${nameOf(selected)}`
+          : `โชว์การ์ดของรางวัลบนจอ LED: ${selectedIndex >= 0 ? `${selectedIndex + 1}. ` : ""}${nameOf(selected)}`,
+        run: () => (prizeShown ? setBreak(false) : selected && selectPrize(selected)),
+      }
+    : !full && !prizeShown
+    ? {
+        kind: "next",
+        label: "โชว์ของรางวัล",
+        cn: "预览",
+        sub: "ให้คนดูเห็นของรางวัลบนจอ LED ก่อน แล้วค่อยเริ่มสุ่ม",
+        run: () => selected && selectPrize(selected),
+      }
     : !full
     ? {
         kind: "start",
@@ -329,8 +364,16 @@ export default function AdminPage() {
         sub: qty > 1 ? `ผู้ชนะคนที่ ${winners.length + 1} จาก ${qty}` : "รางวัลนี้มีผู้ชนะ 1 คน",
         run: () => {
           realtime.send("START_SPIN");
-          playSound("start");
         },
+      }
+    : !intermission
+    ? {
+        // all seats filled: take the winners off the wall first, back to the slow globe; the next prize comes after
+        kind: "next",
+        label: "จบรางวัลนี้",
+        cn: "结束",
+        sub: nextPrize ? "จอ LED กลับไปโชว์ลูกแก้วหมุนช้าๆ แล้วค่อยกดรางวัลถัดไป" : "รางวัลสุดท้ายแล้ว จอ LED กลับไปโชว์ลูกแก้วหมุนช้าๆ",
+        run: () => setBreak(true),
       }
     : nextPrize
     ? {
@@ -346,7 +389,8 @@ export default function AdminPage() {
   function pressMain() {
     if (mainOff || !main.run) return;
     // START/STOP: hold until the server answers, or 6 s if the connection drops
-    lockFor(main.kind === "next" ? GUARD_MS : 6000);
+    awaiting.current = main.kind === "start" || main.kind === "stop";
+    lockFor(awaiting.current ? 6000 : GUARD_MS);
     main.run();
   }
 
@@ -370,10 +414,19 @@ export default function AdminPage() {
   function askResetAll() {
     setConfirm({
       title: "ล้างผลทั้งหมด?",
-      body: `ผู้ชนะ ${totalWon} คนจากทุกรางวัล${absent.length ? ` และคนที่ไม่มารับ ${absent.length} คน` : ""} จะหายไป ทั้งในหน้านี้และในชีตผู้ชนะ ทุกคนจะกลับมามีสิทธิ์สุ่ม`,
+      body: `ผู้ชนะ ${totalWon} คนจากทุกรางวัล${absent.length ? ` และคนที่ไม่มารับ ${absent.length} คน` : ""} จะหายไป ทั้งในหน้านี้และในชีตผู้ชนะ ทุกคนจะกลับมามีสิทธิ์สุ่ม แล้วกลับไปเริ่มที่รางวัลที่ 1 จอ LED เหลือแค่ลูกแก้วหมุนช้าๆ`,
       action: "ล้างผลทั้งหมด",
       typed: "ล้าง",
-      run: () => realtime.send("RESET"),
+      run: () => {
+        realtime.send("RESET");
+        // start again from the first prize, card closed: the big button says "start the draw"
+        const first = prizes[0];
+        if (first) {
+          lastPrizeId.current = idOf(first);
+          realtime.send("SET_PRIZE", { prize: first });
+          realtime.send("SET_UI", { ui: { selectedPrizeIndex: 1 } });
+        }
+      },
     });
   }
 
@@ -409,19 +462,27 @@ export default function AdminPage() {
         </div>
 
         <div className="adm-tools">
-          <div className="adm-sound">
-            <button type="button" className="adm-link" aria-pressed={soundOn} onClick={() => setSoundOn((v) => !v)}>
-              {soundOn ? "เสียงเปิด" : "เสียงปิด"}
+          <div className="adm-sound" title="เสียงที่ออกจากจอ LED (หน้า Presenter)">
+            <span className="adm-sound-label">เสียงจอ LED</span>
+            <button
+              type="button"
+              className={`adm-link ${wallSoundOn ? "" : "is-danger"}`}
+              aria-pressed={wallSoundOn}
+              disabled={!connected}
+              onClick={() => realtime.send("SET_UI", { ui: { soundOn: !wallSoundOn } })}
+            >
+              {wallSoundOn ? "เสียงเปิด" : "ปิดเสียงอยู่"}
             </button>
             <input
               type="range"
               min={0}
               max={100}
-              value={Math.round(volume * 100)}
-              disabled={!soundOn}
-              onChange={(e) => setVolume(clamp01(Number(e.target.value) / 100))}
-              aria-label="ความดังเสียงหน้า Admin"
+              value={Math.round((wallDrag ?? wallVolume) * 100)}
+              disabled={!connected || !wallSoundOn}
+              onChange={(e) => setWallDrag(clamp01(Number(e.target.value) / 100))}
+              aria-label="ความดังเสียงจอ LED"
             />
+            <span className="adm-sound-pct">{Math.round((wallDrag ?? wallVolume) * 100)}%</span>
           </div>
           <a className="adm-btn" href="/presenter" target="_blank" rel="noreferrer">
             เปิดจอ LED
@@ -440,7 +501,39 @@ export default function AdminPage() {
       <main className="adm-main">
         {/* ---------- prize on stage ---------- */}
         <section className={`adm-stage ${spinning ? "is-spinning" : ""}`} aria-label="รางวัลที่กำลังสุ่ม">
-          <div className="adm-show">
+          {intermission && (
+            <div className="adm-break" role="status">
+              <PauseIcon />
+              <div className="adm-break-text">
+                {full ? (
+                  <>
+                    <b>
+                      จบ{selectedIndex >= 0 ? `รางวัลที่ ${selectedIndex + 1}` : "รางวัลนี้"}แล้ว <small>结束</small>
+                    </b>
+                    <span>
+                      จอ LED โชว์ลูกแก้วหมุนช้าๆ ·{" "}
+                      {nextPrize ? "กด “รางวัลถัดไป” เมื่อพร้อม" : "สุ่มครบทุกรางวัลแล้ว"}
+                    </span>
+                  </>
+                ) : notStarted ? (
+                  <>
+                    <b>
+                      ยังไม่เริ่มจับรางวัล <small>等待开始</small>
+                    </b>
+                    <span>จอ LED โชว์แค่ลูกแก้วหมุนช้าๆ · กด “เริ่มจับรางวัล” เมื่อพิธีกรพร้อม</span>
+                  </>
+                ) : (
+                  <>
+                    <b>
+                      ช่วงพักอยู่ <small>休息中</small>
+                    </b>
+                    <span>จอ LED โชว์แค่ลูกแก้วหมุนช้าๆ · กด “กลับมาจับรางวัล” หรือเลือกรางวัลจากรายการ</span>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+          <div className={`adm-show ${intermission ? "is-resting" : ""}`}>
             <div className="adm-mirror">
               <div className="adm-glass">
                 {img ? <PrizeImg key={img} src={img} /> : <span className="adm-noimg">ไม่มีรูป</span>}
@@ -461,6 +554,18 @@ export default function AdminPage() {
                 <i aria-hidden />
                 โชว์รางวัลนี้บนจอ LED <small>预览</small>
               </button>
+              {!intermission && (
+                <button
+                  type="button"
+                  className="adm-btn adm-break-btn"
+                  disabled={spinning || revealing || !connected}
+                  onClick={() => setBreak(true)}
+                  title="จอ LED โชว์แค่ลูกแก้วหมุนช้าๆ ไม่มีชื่อรางวัลหรือผู้ชนะ จบเมื่อกดเลือกรางวัลจากรายการ"
+                >
+                  <PauseIcon />
+                  เริ่มช่วงพัก <small>休息</small>
+                </button>
+              )}
             </div>
           </div>
 
@@ -469,6 +574,18 @@ export default function AdminPage() {
               <h3>
                 ผู้ชนะ {winners.length} จาก {qty} คน
               </h3>
+              {winners.length > 0 && (
+                <button
+                  type="button"
+                  className={`adm-btn adm-sum-btn ${summaryOn ? "is-on" : ""}`}
+                  aria-pressed={summaryOn}
+                  disabled={spinning || revealing || !connected}
+                  onClick={() => realtime.send("SET_UI", { ui: { summaryPrizeId: summaryOn ? "" : selectedId } })}
+                  title="โชว์รายชื่อผู้ชนะทั้งหมดของรางวัลนี้บนจอ LED สำหรับถ่ายรูปรวม"
+                >
+                  {summaryOn ? "ปิดสรุปรายชื่อ" : "สรุปรายชื่อบนจอ LED"} <small>合影</small>
+                </button>
+              )}
               {winners.length > 0 && (
                 <button type="button" className="adm-link is-danger" disabled={spinning} onClick={askResetPrize}>
                   ล้างผลรางวัลนี้
@@ -647,7 +764,6 @@ export default function AdminPage() {
                 className="adm-btn"
                 onClick={() => {
                   confirm.alt?.run();
-                  playSound("click");
                   setConfirm(null);
                 }}
               >
@@ -660,7 +776,6 @@ export default function AdminPage() {
               disabled={!!confirm.typed && typed.trim() !== confirm.typed}
               onClick={() => {
                 confirm.run();
-                playSound("reset");
                 setConfirm(null);
               }}
             >
@@ -675,7 +790,6 @@ export default function AdminPage() {
           onClose={() => setAddOpen(false)}
           onSaved={() => {
             setAddOpen(false);
-            playSound("click");
             void loadPrizes();
           }}
         />
@@ -807,5 +921,14 @@ function AddPrizeDialog({ onClose, onSaved }: { onClose: () => void; onSaved: ()
         </div>
       </form>
     </Dialog>
+  );
+}
+
+function PauseIcon() {
+  return (
+    <svg className="adm-pause" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="6" y="5" width="4" height="14" rx="1.2" />
+      <rect x="14" y="5" width="4" height="14" rx="1.2" />
+    </svg>
   );
 }

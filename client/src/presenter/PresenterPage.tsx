@@ -9,7 +9,10 @@ import { REST_MS, useSpinController } from "./SpinController";
 import { NameGlobe } from "./NameGlobe";
 import { GoldDust, PrizePreviewFullscreen } from "./PrizeReveal";
 import { WinnerReveal } from "./WinnerReveal";
+import { FullscreenButton, useFullscreen } from "./Fullscreen";
+import { PrizeSummary } from "./PrizeSummary";
 import { playSlowdown, playSpin, playWin, stopSuspense } from "./sfx";
+import { setRevealVolume } from "../shared/revealSfx";
 
 const BG_IMAGE = "/images/presenter-bg-gala.jpg";
 const FRAME_IMAGE = "/images/globe-frame.webp";
@@ -21,6 +24,7 @@ export default function PresenterPage() {
   // between STOP and the winner: the globe is slowing down
   const [slowing, setSlowing] = useState(false);
   const spin = useSpinController();
+  const fullscreen = useFullscreen();
 
   useEffect(() => {
     realtime.connect();
@@ -78,19 +82,28 @@ export default function PresenterPage() {
   // removed or reset while the globe slows: nothing left to wait for
   const holding = slowing && !spinning && !!state?.lastWinner;
   const previewOpen = !!state?.ui?.showPrizePreview && !spinning;
+  // a break between draws: the globe turning slowly, no prize (it stays a secret until its card opens), no winner
+  const intermission = !!state?.ui?.intermission && !spinning && !holding && !previewOpen;
   // The last winner stays up until the next card opens. After that the globe is next, not the old winner again,
   // and never a winner of another prize.
   const last = state?.lastWinner ?? null;
   const lastId = last ? safeStr(last.participant_id || last.name) : "";
   const [seen, setSeen] = useState("");
   useEffect(() => {
-    if (previewOpen) setSeen(lastId);
+    if (previewOpen || intermission) setSeen(lastId);
     else if (spinning) setSeen("");
-  }, [previewOpen, spinning, lastId]);
+  }, [previewOpen, intermission, spinning, lastId]);
   const ofThisPrize = !!last && winners.some((w) => safeStr(w.participant_id || w.name) === lastId);
-  const winner = spinning || holding || previewOpen || seen === lastId || !ofThisPrize ? null : last;
+  const winner = spinning || holding || previewOpen || intermission || seen === lastId || !ofThisPrize ? null : last;
   const index = typeof state?.ui?.selectedPrizeIndex === "number" ? state.ui.selectedPrizeIndex : undefined;
+  // every winner of this prize on one screen, for the group photo
+  const summary = !!prizeId && state?.ui?.summaryPrizeId === prizeId && winners.length > 0 && !spinning && !holding;
   const full = winners.length >= qty;
+
+  // sound on or off and its volume come from /admin
+  const soundOn = state?.ui?.soundOn !== false;
+  const volume = typeof state?.ui?.volume === "number" ? state.ui.volume : 1;
+  useEffect(() => setRevealVolume(soundOn ? volume : 0), [soundOn, volume]);
 
   const wasSpinning = useRef(false);
   useEffect(() => {
@@ -121,7 +134,7 @@ export default function PresenterPage() {
   useEffect(() => stopSuspense, []);
 
   return (
-    <div className={`pr-root ${spinning || holding ? "is-spinning" : ""}`}>
+    <div className={`pr-root ${spinning || holding ? "is-spinning" : ""} ${fullscreen.idle ? "is-idle" : ""}`}>
       <div className="pr-scene">
         <img className="pr-dim" src={BG_IMAGE} alt="" />
         <div className="pr-shade" />
@@ -137,7 +150,7 @@ export default function PresenterPage() {
       </div>
       <GoldDust />
 
-      {prizeName && !winner && (
+      {prizeName && !winner && !intermission && (
         <div className="pr-caption">
           {index !== undefined && <p>รางวัลที่ {index}</p>}
           <h2>
@@ -171,15 +184,18 @@ export default function PresenterPage() {
         />
       )}
 
+      {summary && <PrizeSummary winners={winners} prizeName={prizeName} prizeImg={prizeImg} prizeIndex={index} />}
+
       <PrizePreviewFullscreen
         open={previewOpen}
-        onDone={() => realtime.send("SET_UI", { ui: { showPrizePreview: false } })}
         prizeId={prizeId}
         prizeQty={qty}
         prizeName={prizeName}
         prizeImg={prizeImg}
         prizeIndex={index}
       />
+
+      <FullscreenButton {...fullscreen} />
 
       {!connected && <div className="pr-offline">กำลังเชื่อมต่อใหม่…</div>}
     </div>
